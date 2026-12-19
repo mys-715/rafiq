@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f766e">
+<title>رفيق — مساعد الطالب</title>
+<meta name="description" content="رفيق: تطبيق عربي للطالب يجمع ملخصات المحاضرات بالذكاء الاصطناعي، المهام، العادات، والكورسات المجانية في مكان واحد.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <img src="icon.svg" alt="" width="30" height="30">
+    <div class="brand-text">
+      <strong>رفيق</strong>
+      <span>مساعد الطالب</span>
+    </div>
+  </div>
+  <button class="icon-btn" id="settingsBtn" type="button" aria-label="الإعدادات" title="الإعدادات">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9.4 5.4-1.9-1.1c.05-.4.05-.8 0-1.2l1.9-1.1a.6.6 0 0 0 .2-.8l-1.6-2.8a.6.6 0 0 0-.8-.2l-1.9 1.1c-.3-.2-.7-.4-1-.6V3.6a.6.6 0 0 0-.6-.6h-3.2a.6.6 0 0 0-.6.6v2.2c-.4.1-.7.3-1 .6L8.9 5.3a.6.6 0 0 0-.8.2L6.5 8.3a.6.6 0 0 0 .2.8l1.9 1.1c-.05.4-.05.8 0 1.2L6.7 12.5a.6.6 0 0 0-.2.8l1.6 2.8c.2.3.5.4.8.2l1.9-1.1c.3.2.7.4 1 .6v2.2c0 .3.3.6.6.6h3.2c.3 0 .6-.3.6-.6v-2.2c.4-.1.7-.3 1-.6l1.9 1.1c.3.2.6.1.8-.2l1.6-2.8a.6.6 0 0 0-.1-.7Z"/></svg>
+  </button>
+</header>
+
+<main id="main">
+  <!-- ============ ملخصات ============ -->
+  <section class="view" id="view-summaries">
+    <h1 class="view-title">ملخصات المحاضرات</h1>
+    <p class="view-sub">الصق نص المحاضرة، أو سجّل صوتك، وخذ ملخصًا منظّمًا وأسئلة مراجعة.</p>
+
+    <div class="card">
+      <label class="label" for="lectureText">نص المحاضرة</label>
+      <textarea id="lectureText" class="textarea" rows="7" placeholder="الصق هنا نص المحاضرة أو الملزمة…"></textarea>
+
+      <div class="row wrap gap-sm">
+        <button class="btn ghost" id="micBtn" type="button">
+          <span aria-hidden="true">🎙</span> تسجيل صوتي
+        </button>
+        <label class="btn ghost" for="audioInput">
+          <span aria-hidden="true">📎</span> رفع تسجيل
+        </label>
+        <input id="audioInput" type="file" accept="audio/*" hidden>
+        <button class="btn ghost" id="exampleBtn" type="button">مثال</button>
+      </div>
+
+      <div class="row between top-gap">
+        <span class="hint" id="charCount">0 حرف</span>
+        <button class="btn primary" id="summarizeBtn" type="button">لخّص الآن</button>
+      </div>
+    </div>
+
+    <p class="status" id="summaryStatus" hidden></p>
+    <div id="summaryResult" hidden></div>
+
+    <h2 class="section-title">الملخصات المحفوظة</h2>
+    <div id="summaryHistory" class="stack"></div>
+  </section>
+
+  <!-- ============ مهام ============ -->
+  <section class="view" id="view-tasks" hidden>
+    <h1 class="view-title">المهام</h1>
+    <p class="view-sub">أضف مهامك بتواريخ، وعلّم المنجز، وفلتر ما تبقّى.</p>
+
+    <form class="card" id="taskForm" autocomplete="off">
+      <label class="label" for="taskTitle">مهمة جديدة</label>
+      <input id="taskTitle" class="input" placeholder="مثال: مراجعة محاضرة الشبكات" required maxlength="140">
+      <div class="row gap-sm top-gap">
+        <input id="taskDate" class="input" type="date" aria-label="تاريخ التسليم">
+        <button class="btn primary" type="submit">إضافة</button>
+      </div>
+    </form>
+
+    <div class="chips" id="taskFilters" role="group" aria-label="فلترة المهام">
+      <button class="chip active" type="button" data-filter="all">الكل</button>
+      <button class="chip" type="button" data-filter="today">اليوم</button>
+      <button class="chip" type="button" data-filter="overdue">متأخرة</button>
+      <button class="chip" type="button" data-filter="done">منجزة</button>
+    </div>
+
+    <div id="taskList" class="stack"></div>
+  </section>
+
+  <!-- ============ عادات ============ -->
+  <section class="view" id="view-habits" hidden>
+    <h1 class="view-title">العادات</h1>
+    <p class="view-sub">سجّل التزامك كل يوم، وشوف نسبتك في آخر ٧ أيام.</p>
+
+    <div class="card" id="habitSummaryCard">
+      <div class="row between">
+        <div>
+          <div class="hint">التزامك هذا الأسبوع</div>
+          <div class="big-num" id="habitOverall">0%</div>
+        </div>
+        <div class="bars" id="habitOverallBars" aria-hidden="true"></div>
+      </div>
+    </div>
+
+    <form class="card" id="habitForm" autocomplete="off">
+      <label class="label" for="habitName">عادة جديدة</label>
+      <div class="row gap-sm">
+        <input id="habitName" class="input" placeholder="مثال: قراءة ٢٠ دقيقة" required maxlength="60">
+        <button class="btn primary" type="submit">إضافة</button>
+      </div>
+    </form>
+
+    <div id="habitsList" class="stack"></div>
+  </section>
+
+  <!-- ============ كورسات ============ -->
+  <section class="view" id="view-courses" hidden>
+    <h1 class="view-title">كورسات مجانية</h1>
+    <p class="view-sub">مجالات، وداخل كل مجال كورسات مجانية حقيقية بروابط تعمل.</p>
+    <div class="chips" id="courseFilters" role="group" aria-label="فلترة المجالات"></div>
+    <div id="coursesList" class="stack"></div>
+  </section>
+</main>
+
+<nav class="tabbar" aria-label="أقسام التطبيق">
+  <button class="tab active" type="button" data-view="summaries">
+    <span class="tab-ic" aria-hidden="true">📝</span><span>ملخصات</span>
+  </button>
+  <button class="tab" type="button" data-view="tasks">
+    <span class="tab-ic" aria-hidden="true">✅</span><span>مهام</span>
+  </button>
+  <button class="tab" type="button" data-view="habits">
+    <span class="tab-ic" aria-hidden="true">📈</span><span>عادات</span>
+  </button>
+  <button class="tab" type="button" data-view="courses">
+    <span class="tab-ic" aria-hidden="true">🎓</span><span>كورسات</span>
+  </button>
+</nav>
+
+<dialog id="settingsDialog" class="dialog">
+  <form method="dialog" class="dialog-inner">
+    <div class="row between">
+      <h2 class="dialog-title">الإعدادات</h2>
+      <button class="icon-btn" value="close" aria-label="إغلاق">✕</button>
+    </div>
+
+    <div class="field-group">
+      <div class="hint">حالة الذكاء الاصطناعي</div>
+      <p class="ai-status" id="aiStatus">…</p>
+    </div>
+
+    <div class="field-group">
+      <label class="label" for="geminiKey">مفتاح Gemini المجاني (اختياري)</label>
+      <input id="geminiKey" class="input" type="password" placeholder="AIza…" autocomplete="off" spellcheck="false">
+      <p class="hint">يُحفظ على جهازك فقط، ولا يُرسل لأي مكان غير جوجل. اتركه فارغًا لاستخدام الطبقة المجانية العامة.</p>
+      <div class="row gap-sm top-gap">
+        <button class="btn ghost" type="button" id="saveKeyBtn">حفظ المفتاح</button>
+        <button class="btn ghost" type="button" id="clearKeyBtn">حذف المفتاح</button>
+      </div>
+    </div>
+
+    <div class="field-group">
+      <div class="hint">بياناتك</div>
+      <div class="row wrap gap-sm">
+        <button class="btn ghost" type="button" id="exportBtn">تصدير نسخة</button>
+        <label class="btn ghost" for="importInput">استيراد نسخة</label>
+        <input id="importInput" type="file" accept="application/json" hidden>
+        <button class="btn ghost danger" type="button" id="wipeBtn">حذف كل البيانات</button>
+      </div>
+    </div>
+
+    <p class="hint about">
+      رفيق يعمل بالكامل في متصفحك: مهامك وعاداتك وملخصاتك محفوظة على جهازك (localStorage)، ولا يوجد حساب ولا سيرفر.
+      صُنع لمشاركة ForgeHacks — مسار الخير الاجتماعي.
+    </p>
+  </form>
+</dialog>
+
+<script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "رفيق — مساعد الطالب",
+  "short_name": "رفيق",
+  "description": "ملخصات المحاضرات بالذكاء الاصطناعي، المهام، العادات، والكورسات المجانية في تطبيق عربي واحد.",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4f6f5",
+  "theme_color": "#0f766e",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icon-maskable.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}
