@@ -270,6 +270,45 @@ const AI = {
     }
     if (audio) throw new Error('تلخيص التسجيل الصوتي يحتاج مفتاح Gemini المجاني (الإعدادات ← حفظ المفتاح). أو استخدم زر «تسجيل صوتي» ليُحوَّل الكلام إلى نص أولًا.');
     throw new Error('تحسين الملخص يحتاج مفتاح Gemini المجاني (الإعدادات ← حفظ المفتاح). الملخص المحلي يعمل بلا مفتاح.');
+  },
+
+  /* طلب نص حر (بلا JSON): يُستخدم لصياغة جواب من مقاطع الملفات، ولتحويل الصوت إلى نص */
+  async generate(parts, ms = 60000) {
+    const key = (state.settings.geminiKey || '').trim();
+    if (!key) throw new Error('لا يوجد مفتاح Gemini محفوظ.');
+    const models = ['gemini-3.6-flash', 'gemini-2.5-flash', 'gemini-2.0-flash'];
+    let lastErr = null;
+    for (const model of models) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`;
+      const r = await fetchJSON(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { temperature: 0.2 } })
+      }, ms);
+      if (r.ok) {
+        const txt = (r.json?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim();
+        if (txt) return txt;
+        lastErr = new Error('رد فارغ من النموذج');
+        continue;
+      }
+      const msg = String(r.json?.error?.message || r.body || '');
+      if (/api key not valid|API_KEY_INVALID|api key expired|permission denied/i.test(msg)) {
+        state.settings.keyStatus = 'bad';
+        saveState();
+        if (typeof renderAiStatus === 'function') renderAiStatus();
+        throw new Error('المفتاح المحفوظ غير صالح. صحّحه من الإعدادات أو احذفه.');
+      }
+      if (r.status === 429) throw new Error('تجاوزت حد الطلبات المجاني مؤقتًا. انتظر دقيقة وأعد المحاولة.');
+      lastErr = new Error(`خطأ ${r.status}`);
+    }
+    throw lastErr || new Error('فشل الاتصال بالنموذج');
+  },
+
+  async transcribe(mime, b64) {
+    return await this.generate([
+      { inline_data: { mime_type: mime, data: b64 } },
+      { text: 'حوّل هذا التسجيل الصوتي إلى نص عربي حرفي كامل، بلا تلخيص ولا تعليق. أعد النص فقط.' }
+    ], 90000);
   }
 };
 
@@ -524,23 +563,11 @@ function setupSummaries() {
     });
   }
 
-  /* رفع تسجيل صوتي: يُرسل للنموذج مباشرة عند وجود مفتاح */
+  /* رفع ملف صوتي من الجهاز: يُحفظ محليًا، ويُحوَّل إلى نص عند وجود مفتاح */
   $('#audioInput').addEventListener('change', (ev) => {
     const file = ev.target.files && ev.target.files[0];
     ev.target.value = '';
-    if (!file) return;
-    if (!AI.hasKey()) {
-      setStatus('رفع التسجيل يحتاج مفتاح Gemini المجاني (الإعدادات ← حفظ المفتاح، دقيقتان). الآن تقدر تسجل بالمايك مباشرة.', true);
-      return;
-    }
-    if (file.size > 15 * 1024 * 1024) { setStatus('الملف كبير. الحد ١٥ ميجابايت.', true); return; }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const b64 = String(reader.result).split(',')[1] || '';
-      runSummarize('', { mime: file.type || 'audio/mpeg', data: b64 });
-    };
-    reader.onerror = () => setStatus('تعذّرت قراءة الملف.', true);
-    reader.readAsDataURL(file);
+    if (file) onAudioFile(file);
   });
 }
 
@@ -1042,16 +1069,531 @@ function setupSettings() {
     r.readAsText(f);
   });
 
-  $('#wipeBtn').addEventListener('click', () => {
-    if (!confirm('حذف كل المهام والعادات والملخصات من هذا الجهاز؟')) return;
+  $('#wipeBtn').addEventListener('click', async () => {
+    if (!confirm('حذف كل المهام والعادات والملخصات والملفات الصوتية والملفات المفهرسة من هذا الجهاز؟')) return;
     state.tasks = []; state.habits = []; state.summaries = [];
     saveState(); renderAll();
-    $('#aiStatus').textContent = 'حُذفت البيانات.';
+    await Store.clear('docs');
+    await Store.clear('audio');
+    askState.docs = [];
+    buildAskIndex();
+    renderDocs();
+    renderAudioSaved();
+    $('#aiStatus').textContent = 'حُذفت البيانات والملفات.';
   });
 }
 
+/* ================= حالة عامة لعناصر الحالة ================= */
+const noteTimers = {};
+function setNote(id, msg, isErr = false, busy = false) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  clearTimeout(noteTimers[id]);
+  if (!msg) { el.hidden = true; el.textContent = ''; return; }
+  el.hidden = false;
+  el.classList.toggle('err', !!isErr);
+  el.textContent = '';
+  if (busy) {
+    const sp = document.createElement('span');
+    sp.className = 'spinner';
+    sp.setAttribute('aria-hidden', 'true');
+    el.append(sp);
+  }
+  const tx = document.createElement('span');
+  tx.textContent = msg;
+  el.append(tx);
+}
+
+/* ================= تخزين الملفات على الجهاز (IndexedDB) ================= */
+const fdb = {
+  p: null,
+  open() {
+    if (this.p) return this.p;
+    this.p = new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) { reject(new Error('لا يوجد IndexedDB')); return; }
+      const req = indexedDB.open('rafiq.files', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('docs')) db.createObjectStore('docs', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('audio')) db.createObjectStore('audio', { keyPath: 'id' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('تعذّر فتح التخزين'));
+    });
+    return this.p;
+  },
+  run(kind, mode, fn) {
+    return this.open().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction(kind, mode);
+      const os = tx.objectStore(kind);
+      let req;
+      try { req = fn(os); } catch (e) { reject(e); return; }
+      tx.oncomplete = () => resolve(req ? req.result : undefined);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('أُلغيت العملية'));
+    }));
+  },
+  put(kind, val) { return this.run(kind, 'readwrite', (os) => os.put(val)); },
+  del(kind, id) { return this.run(kind, 'readwrite', (os) => os.delete(id)); },
+  all(kind) { return this.run(kind, 'readonly', (os) => os.getAll()); },
+  clear(kind) { return this.run(kind, 'readwrite', (os) => os.clear()); }
+};
+
+/* غلاف: يجرّب IndexedDB، ويسقط إلى الذاكرة إن مُنع التخزين (تصفح خاص مثلًا) */
+const Store = {
+  ok: true,
+  mem: { docs: [], audio: [] },
+  async put(kind, val) {
+    if (this.ok) { try { await fdb.put(kind, val); return true; } catch (e) { this.ok = false; } }
+    const arr = this.mem[kind];
+    const i = arr.findIndex((x) => x.id === val.id);
+    if (i >= 0) arr[i] = val; else arr.push(val);
+    return false;
+  },
+  async all(kind) {
+    if (this.ok) { try { return await fdb.all(kind); } catch (e) { this.ok = false; } }
+    return this.mem[kind].slice();
+  },
+  async del(kind, id) {
+    if (this.ok) { try { await fdb.del(kind, id); } catch (e) { this.ok = false; } }
+    this.mem[kind] = this.mem[kind].filter((x) => x.id !== id);
+  },
+  async clear(kind) {
+    if (this.ok) { try { await fdb.clear(kind); } catch (e) { this.ok = false; } }
+    this.mem[kind] = [];
+  }
+};
+
+/* ================= فهرسة الملفات والبحث المحلي (BM25) ================= */
+const ASK_STOP = new Set(('من في على إلى عن أن إن ما لا لم لن هذا هذه ذلك تلك التي الذي الذين مع أو ثم قد كان كانت يكون تكون هو هي هم نحن أنا أنت كل بعض غير بين عند حتى إذا كما لكن بل ولا وما وهو وهي أي أيضا فقط جدا أكثر أقل نحو خلال بعد قبل حيث كذلك هناك هنا مثل حول دون سوف ليس ليست له لها به بها منه منها عليه عليها إليه إليها وقد فإن إلا أما إذ لدى منذ ضمن وفق حسب بلا سوى كان تكون مااذا كيف لماذا هل متى أين اي ايضا').split(/\s+/));
+
+function askTokens(text) {
+  const words = String(text || '').toLowerCase()
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+    .split(/[^\u0621-\u064A0-9A-Za-z]+/);
+  const out = [];
+  for (let w of words) {
+    if (!w || w.length < 2 || ASK_STOP.has(w)) continue;
+    if (w.length > 4 && w.startsWith('ال')) w = w.slice(2);
+    out.push(w);
+  }
+  return out;
+}
+
+function chunkText(text, size = 100, overlap = 20) {
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  const out = [];
+  if (!words.length) return out;
+  const step = Math.max(1, size - overlap);
+  for (let i = 0; i < words.length; i += step) {
+    const slice = words.slice(i, i + size);
+    if (!slice.length) break;
+    out.push(slice.join(' '));
+    if (i + size >= words.length) break;
+  }
+  return out;
+}
+
+const askState = { docs: [], index: null, last: null };
+
+function buildAskIndex() {
+  const chunks = [];
+  for (const d of askState.docs) {
+    (d.chunks || []).forEach((text, i) => {
+      const toks = askTokens(text);
+      const tf = new Map();
+      toks.forEach((t) => tf.set(t, (tf.get(t) || 0) + 1));
+      chunks.push({ docId: d.id, name: d.name, i, text, tf, len: toks.length });
+    });
+  }
+  const df = new Map();
+  for (const c of chunks) for (const t of c.tf.keys()) df.set(t, (df.get(t) || 0) + 1);
+  const avgdl = chunks.length ? chunks.reduce((a, c) => a + c.len, 0) / chunks.length : 0;
+  askState.index = { chunks, df, avgdl, N: chunks.length };
+}
+
+function bm25Search(query, k = 3) {
+  const idx = askState.index;
+  if (!idx || !idx.chunks.length) return [];
+  const terms = [...new Set(askTokens(query))];
+  if (!terms.length) return [];
+  const { chunks, df, avgdl, N } = idx;
+  const k1 = 1.4, b = 0.7;
+  const scored = [];
+  for (const c of chunks) {
+    let score = 0;
+    for (const t of terms) {
+      const tf = c.tf.get(t);
+      if (!tf) continue;
+      const d = df.get(t) || 0;
+      const idf = Math.log(1 + (N - d + 0.5) / (d + 0.5));
+      score += idf * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (c.len / (avgdl || 1))));
+    }
+    if (score > 0) scored.push({ c, score });
+  }
+  scored.sort((a, b2) => b2.score - a.score);
+  return scored.slice(0, k).map((x) => ({ ...x.c, score: x.score }));
+}
+
+/* جواب بلا مفتاح: نختار أفضل جملة أو جملتين من أقرب المقاطع، بلا توليد ولا اختلاق */
+function extractAnswer(query, hits) {
+  const terms = new Set(askTokens(query));
+  const picked = [];
+  // الجواب يُقتطف من المقطع الأقرب وحده ليبقى مترابطًا؛ وإن لم تكن فيه جملة مطابقة ننتقل للتالي
+  const source = [];
+  for (const h of hits) {
+    const parts = String(h.text || '').split(/(?<=[.!؟?؛])\s+|\n+/);
+    if (parts.some((x) => askTokens(x).some((t) => terms.has(t)))) { source.push(h); break; }
+  }
+  (source.length ? source : hits.slice(0, 1)).forEach((h, hi) => {
+    const parts = String(h.text || '').split(/(?<=[.!؟?؛])\s+|\n+/).map((x) => x.trim()).filter((x) => x.length > 25);
+    parts.forEach((sentence, si) => {
+      const toks = askTokens(sentence);
+      if (!toks.length) return;
+      let hitsCount = 0;
+      toks.forEach((t) => { if (terms.has(t)) hitsCount++; });
+      if (!hitsCount) return;
+      const score = hitsCount / Math.sqrt(toks.length + 1) + (hi === 0 ? 0.3 : 0) + (si === 0 ? 0.08 : 0);
+      picked.push({ sentence, score, order: picked.length });
+    });
+  });
+  picked.sort((a, b) => b.score - a.score);
+  const best = picked.slice(0, 2).sort((a, b) => a.order - b.order).map((x) => x.sentence);
+  if (best.length) return best.join(' ');
+  return String(hits[0].text || '').slice(0, 260).trim() + '…';
+}
+
+/* جواب بصياغة النموذج من المقاطع نفسها فقط */
+async function geminiAnswer(question, hits) {
+  const context = hits.map((h, i) => `[مقطع ${i + 1} — ${h.name}] ${h.text}`).join('\n\n');
+  const prompt = `أنت مساعد دراسي عربي. أجب عن السؤال بالاعتماد على المقاطع التالية فقط، في ثلاثة أسطر كحد أقصى.
+إن لم يكن الجواب موجودًا فيها فاكتب حرفيًا: لم أجد الجواب في ملفاتك.
+لا تضف أي معلومة من خارج المقاطع، واكتب رقم المقطع الذي أخذت منه الجواب بين قوسين في النهاية.
+
+${context}
+
+السؤال: ${question}`;
+  return await AI.generate([{ text: prompt }], 45000);
+}
+
+function chunkLabel(n) {
+  if (n === 1) return 'مقطع واحد';
+  if (n === 2) return 'مقطعان';
+  if (n >= 3 && n <= 10) return `${toAr(n)} مقاطع`;
+  return `${toAr(n)} مقطعًا`;
+}
+
+const fmtSize = (b) => (b < 1024 ? `${toAr(b)} بايت`
+  : b < 1048576 ? `${toAr(Math.round(b / 1024))} كيلوبايت`
+    : `${toAr((b / 1048576).toFixed(1))} ميجابايت`);
+
+/* ================= قسم «اسأل ملفاتك» ================= */
+const DOC_EXT = ['pdf', 'docx', 'txt'];
+const DOC_LABEL = { pdf: 'PDF', docx: 'DOCX', txt: 'TXT' };
+
+function docExt(name) {
+  const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
+  return m ? m[1].toLowerCase() : '';
+}
+
+async function addDoc({ name, type, text, size }) {
+  const chunks = chunkText(text);
+  if (!chunks.length) throw new Error('النص قصير جدًا للفهرسة.');
+  const doc = {
+    id: uid(),
+    name: String(name || 'ملف').slice(0, 120),
+    type,
+    size: size || 0,
+    at: Date.now(),
+    words: String(text).split(/\s+/).filter(Boolean).length,
+    chunks
+  };
+  askState.docs.unshift(doc);
+  await Store.put('docs', doc);
+  buildAskIndex();
+  renderDocs();
+  $('#askCard').hidden = false;
+  setNote('askStatus', `فهرسنا الملف: ${doc.name} — ${chunkLabel(chunks.length)}. اسأل عنه الآن.`);
+}
+
+async function addDocFromFile(file) {
+  const name = file.name || 'ملف';
+  const ext = docExt(name);
+  if (!DOC_EXT.includes(ext)) { setNote('askStatus', 'الصيغ المدعومة: PDF نصي، DOCX، TXT.', true); return; }
+  if (file.size > 20 * 1024 * 1024) { setNote('askStatus', 'الملف أكبر من ٢٠ ميجابايت.', true); return; }
+  setNote('askStatus', `يقرأ «${name}» ويفهرسه على جهازك…`, false, true);
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let text = '';
+    if (ext === 'txt') text = new TextDecoder('utf-8').decode(bytes);
+    else if (ext === 'docx') text = await RafiqExtract.docxText(bytes);
+    else text = await RafiqExtract.pdfText(bytes);
+    text = String(text || '').replace(/\u0000/g, '').trim();
+    if (text.replace(/\s/g, '').length < 40) {
+      throw new Error('لم نجد نصًا كافيًا في الملف. إن كان PDF مصوّرًا (سكانر) أو محميًا، الصق النص يدويًا بدلًا منه.');
+    }
+    await addDoc({ name, type: ext, text, size: file.size });
+  } catch (e) {
+    setNote('askStatus', e.message || 'تعذّر قراءة الملف.', true);
+  }
+}
+
+function renderDocs() {
+  const box = $('#docList');
+  const askCard = $('#askCard');
+  if (!box) return;
+  if (!askState.docs.length) {
+    box.innerHTML = `<div class="empty">
+      <p>لا ملفات مفهرسة بعد. ارفع ملفًا أو الصق نصًا، وكل شيء يبقى على جهازك.</p>
+      <button class="btn primary" type="button" data-empty="upload">
+        <svg class="ic" aria-hidden="true"><use href="#i-upload"/></svg> ارفع ملفك الأول
+      </button>
+    </div>`;
+    const b = $('[data-empty="upload"]', box);
+    if (b) b.addEventListener('click', () => $('#docInput').click());
+    if (askCard) askCard.hidden = true;
+    return;
+  }
+  if (askCard) askCard.hidden = false;
+  box.innerHTML = askState.docs.map((d) => `
+    <div class="doc">
+      <div class="doc-main">
+        <div class="task-title">${esc(d.name)}</div>
+        <div class="hint">${esc(DOC_LABEL[d.type] || d.type.toUpperCase())} · ${chunkLabel((d.chunks || []).length)} · ${toAr(d.words || 0)} كلمة · ${esc(fmtDate(isoOf(new Date(d.at))))}</div>
+      </div>
+      <button class="task-act danger" type="button" data-doc-del="${d.id}" aria-label="حذف «${esc(d.name)}» من الفهرسة">
+        <svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>
+      </button>
+    </div>`).join('');
+  $$('[data-doc-del]', box).forEach((b) => b.addEventListener('click', async () => {
+    const doc = askState.docs.find((x) => x.id === b.dataset.docDel);
+    if (!doc) return;
+    if (!confirm(`حذف «${doc.name}» من الفهرسة؟`)) return;
+    askState.docs = askState.docs.filter((x) => x.id !== b.dataset.docDel);
+    await Store.del('docs', doc.id);
+    buildAskIndex();
+    renderDocs();
+    setNote('askStatus', 'حُذف الملف من الفهرسة.');
+  }));
+}
+
+function highlightTerms(text, query) {
+  const words = String(query || '').split(/[^\u0621-\u064A0-9A-Za-z]+/).filter((w) => w.length >= 3).slice(0, 6);
+  let html = esc(text);
+  for (const w of words) {
+    const safe = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    html = html.replace(new RegExp(`(${safe})`, 'g'), '<mark>$1</mark>');
+  }
+  return html;
+}
+
+function excerpt(text, query, max = 320) {
+  const t = String(text || '');
+  if (t.length <= max) return t;
+  const words = String(query || '').split(/[^\u0621-\u064A0-9A-Za-z]+/).filter((w) => w.length >= 3);
+  let pos = -1;
+  for (const w of words) { const p = t.indexOf(w); if (p >= 0 && (pos < 0 || p < pos)) pos = p; }
+  const start = pos > 60 ? pos - 60 : 0;
+  return (start > 0 ? '…' : '') + t.slice(start, start + max).trim() + (start + max < t.length ? '…' : '');
+}
+
+function renderAsk(query, hits, answer, opts = {}) {
+  const box = $('#askResult');
+  if (!box) return;
+  box.hidden = false;
+  if (!hits.length) {
+    box.innerHTML = `<div class="card">
+      <div class="sum-title">لم أجد مقاطع قريبة</div>
+      <p class="hint top-gap">ما لقيت كلمات سؤالك في الملفات المفهرسة. جرّب كلمة أخرى من الملف نفسه، أو ارفع الملف الذي فيه الجواب.</p>
+    </div>`;
+    box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  const badge = opts.ai
+    ? '<span class="badge">صياغة بالذكاء الاصطناعي من مقاطعك</span>'
+    : '<span class="badge local">جواب مقتطف من مقاطعك — بلا إنترنت</span>';
+  const snippets = hits.map((h, i) => `
+    <div class="snippet">
+      <div class="snippet-src">${esc(h.name)} · مقطع ${toAr(h.i + 1)}${i === 0 ? ' · الأقرب' : ''}</div>
+      <p>${highlightTerms(excerpt(h.text, query), query)}</p>
+    </div>`).join('');
+  box.innerHTML = `<div class="card">
+    <div class="sum-head">
+      <div>
+        <div class="sum-title">الجواب</div>
+        <div class="hint">${badge}</div>
+      </div>
+    </div>
+    <p class="answer-text">${highlightTerms(answer || '—', query)}</p>
+    <div class="sum-block"><h3>أقرب المقاطع (${toAr(hits.length)})</h3>${snippets}</div>
+    ${opts.note ? `<p class="sum-note">${esc(opts.note)}</p>` : ''}
+    ${opts.ai ? '<p class="sum-note">أُرسلت هذه المقاطع وحدها إلى Google لصياغة الجواب، ولم يُرسل الملف كاملًا.</p>' : '<p class="sum-note">لم يُرسل أي شيء إلى أي جهة: البحث والجواب داخل المتصفح.</p>'}
+  </div>`;
+  box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function askFiles() {
+  const btn = $('#askBtn');
+  const q = ($('#askInput').value || '').trim();
+  if (q.length < 3) { toast('اكتب سؤالًا أوضح أولًا.'); return; }
+  if (!askState.index || !askState.index.chunks.length) { toast('ارفع ملفًا أولًا.'); return; }
+  btn.disabled = true;
+  const hits = bm25Search(q, 3);
+  const local = hits.length ? extractAnswer(q, hits) : '';
+  askState.last = { q, hits };
+  renderAsk(q, hits, local, { ai: false });
+  if (hits.length && AI.hasKey()) {
+    try {
+      const better = await geminiAnswer(q, hits);
+      renderAsk(q, hits, better, { ai: true });
+    } catch (e) {
+      renderAsk(q, hits, local, { ai: false, note: `تعذّرت صياغة الجواب بالذكاء الاصطناعي: ${e.message}` });
+    }
+  }
+  btn.disabled = false;
+}
+
+function setupAsk() {
+  $('#docInput').addEventListener('change', (ev) => {
+    const f = ev.target.files && ev.target.files[0];
+    ev.target.value = '';
+    if (f) addDocFromFile(f);
+  });
+  $('#pasteToggle').addEventListener('click', () => {
+    const w = $('#pasteWrap');
+    w.hidden = !w.hidden;
+    $('#pasteToggle').setAttribute('aria-expanded', w.hidden ? 'false' : 'true');
+    if (!w.hidden) $('#pasteText').focus();
+  });
+  $('#pasteAdd').addEventListener('click', async () => {
+    const text = ($('#pasteText').value || '').trim();
+    const name = ($('#pasteName').value || '').trim() || 'نص ملصق';
+    if (text.replace(/\s/g, '').length < 40) { setNote('askStatus', 'النص قصير جدًا. الصق نصًا أطول.', true); return; }
+    setNote('askStatus', 'يفهرس النص على جهازك…', false, true);
+    try {
+      await addDoc({ name, type: 'txt', text, size: text.length });
+      $('#pasteText').value = '';
+      $('#pasteName').value = '';
+      $('#pasteWrap').hidden = true;
+      $('#pasteToggle').setAttribute('aria-expanded', 'false');
+    } catch (e) {
+      setNote('askStatus', e.message || 'تعذّرت الفهرسة.', true);
+    }
+  });
+  $('#askBtn').addEventListener('click', askFiles);
+  $('#askInput').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); askFiles(); } });
+}
+
+/* ================= الملفات الصوتية ================= */
+const AUDIO_TYPES = { mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', ogg: 'audio/ogg' };
+const audioMime = (name, fallback) => AUDIO_TYPES[docExt(name)] || fallback || 'audio/mpeg';
+let playingAudio = null;
+
+async function renderAudioSaved() {
+  const wrap = $('#audioSavedWrap');
+  const box = $('#audioSaved');
+  if (!wrap || !box) return;
+  const list = (await Store.all('audio')).sort((a, b) => b.at - a.at);
+  if (!list.length) { wrap.hidden = true; box.innerHTML = ''; return; }
+  wrap.hidden = false;
+  box.innerHTML = list.map((a) => `
+    <div class="audio-item">
+      <div class="doc-main">
+        <div class="task-title">${esc(a.name)}</div>
+        <div class="hint">${esc(fmtSize(a.size || 0))} · ${esc(fmtDate(isoOf(new Date(a.at))))}${a.text ? ' · حُوّل إلى نص' : ' · لم يُحوَّل بعد'}</div>
+      </div>
+      <button class="btn ghost small" type="button" data-play="${a.id}">
+        <svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> تشغيل
+      </button>
+      <button class="btn small ghost" type="button" data-transcribe="${a.id}">حوّل ولخّص</button>
+      <button class="task-act danger" type="button" data-audio-del="${a.id}" aria-label="حذف ${esc(a.name)}">
+        <svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>
+      </button>
+    </div>`).join('');
+
+  $$('[data-play]', box).forEach((b) => b.addEventListener('click', async () => {
+    const rec = list.find((x) => x.id === b.dataset.play);
+    if (!rec || !rec.blob) return;
+    if (playingAudio) { playingAudio.pause(); playingAudio = null; }
+    playingAudio = new Audio(URL.createObjectURL(rec.blob));
+    playingAudio.play().catch(() => setStatus('تعذّر تشغيل الملف.', true));
+  }));
+  $$('[data-transcribe]', box).forEach((b) => b.addEventListener('click', async () => {
+    const rec = list.find((x) => x.id === b.dataset.transcribe);
+    if (rec) transcribeAudio(rec);
+  }));
+  $$('[data-audio-del]', box).forEach((b) => b.addEventListener('click', async () => {
+    const rec = list.find((x) => x.id === b.dataset.audioDel);
+    if (!rec) return;
+    if (!confirm(`حذف الملف الصوتي «${rec.name}» من جهازك؟`)) return;
+    await Store.del('audio', rec.id);
+    renderAudioSaved();
+    setStatus('حُذف الملف الصوتي.');
+  }));
+}
+
+async function onAudioFile(file) {
+  const ext = docExt(file.name);
+  if (!AUDIO_TYPES[ext]) { setStatus('الصيغ المدعومة: mp3، m4a، wav، ogg.', true); return; }
+  if (file.size > 15 * 1024 * 1024) { setStatus('الملف أكبر من ١٥ ميجابايت. قسّمه أو اضغطه.', true); return; }
+  const rec = { id: uid(), name: file.name || 'تسجيل', mime: audioMime(file.name, file.type), size: file.size, at: Date.now(), blob: file };
+  const saved = await Store.put('audio', rec);
+  await renderAudioSaved();
+  if (!AI.hasKey()) {
+    setStatus(`حفظنا «${rec.name}» على جهازك (${fmtSize(file.size)}). تحويل الصوت إلى نص يحتاج مفتاح Gemini المجاني أو اتصالًا؛ والملخص النصي يعمل بلا مفتاح: الصق النص أو سجّل بالمايك.`);
+    return;
+  }
+  transcribeAudio(rec, saved);
+}
+
+async function transcribeAudio(rec, saved) {
+  if (!AI.hasKey()) {
+    setStatus('تحويل الصوت إلى نص يحتاج مفتاح Gemini المجاني (الإعدادات ← حفظ المفتاح، دقيقتان). الملخص النصي يعمل بلا مفتاح.', true);
+    return;
+  }
+  setStatus(`يحوّل «${rec.name}» إلى نص… قد يأخذ نصف دقيقة.`, false, true);
+  try {
+    const b64 = await blobToBase64(rec.blob);
+    const text = (await AI.transcribe(rec.mime || 'audio/mpeg', b64)).trim();
+    if (text.replace(/\s/g, '').length < 30) {
+      setStatus('لم نسمع كلامًا واضحًا في الملف. جرّب تسجيلًا أوضح أو ارفع ملفًا آخر.', true);
+      return;
+    }
+    rec.text = text;
+    rec.at = rec.at || Date.now();
+    await Store.put('audio', rec);
+    renderAudioSaved();
+    $('#lectureText').value = text;
+    $('#charCount').textContent = `${toAr(text.trim().length)} حرف`;
+    await runSummarize(text, null);
+    setStatus('حُوّل الصوت إلى نص، والنص في المحرر فوق. تقدر تعدّله قبل التلخيص.', false);
+  } catch (e) {
+    setStatus(`تعذّر تحويل الصوت إلى نص: ${e.message || 'خطأ غير معروف'}. الملف محفوظ على جهازك.`, true);
+  }
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+    r.onerror = () => reject(new Error('تعذّرت قراءة الملف.'));
+    r.readAsDataURL(blob);
+  });
+}
+
+async function initFiles() {
+  try {
+    askState.docs = await Store.all('docs');
+  } catch (e) { askState.docs = []; }
+  buildAskIndex();
+  renderDocs();
+  try { await renderAudioSaved(); } catch (e) { /* لا صوت محفوظ */ }
+  if (!Store.ok) setNote('askStatus', 'التخزين الدائم غير متاح في هذا المتصفح (تصفح خاص؟). الملفات ستبقى لهذه الجلسة فقط.', true);
+}
+
 /* ================= التنقل ================= */
-const VIEWS = ['summaries', 'tasks', 'habits', 'courses'];
+const VIEWS = ['summaries', 'tasks', 'habits', 'courses', 'ask'];
 
 function showView(name) {
   if (!VIEWS.includes(name)) name = 'summaries';
@@ -1078,8 +1620,9 @@ function renderAll() {
 
 function init() {
   loadState();
-  setupNav(); setupSummaries(); setupTasks(); setupHabits(); setupCourses(); setupSettings();
+  setupNav(); setupSummaries(); setupTasks(); setupHabits(); setupCourses(); setupSettings(); setupAsk();
   renderAll();
+  initFiles();
   showView(location.hash.slice(1) || 'summaries');
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     /* عند نشر نسخة جديدة: عامل الخدمة الجديد يأخذ الصفحة، فنعيد تحميلها مرة واحدة
