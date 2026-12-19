@@ -153,6 +153,8 @@ const AI = {
       }
       throw new Error(sec ? `الطبقة المجانية تسمح بطلب كل 45 ثانية لكل شبكة. أعد المحاولة بعد ${sec} ثانية.` : 'الطبقة المجانية مشغولة الآن. أعد المحاولة بعد قليل.');
     }
+    const em = String(r.json?.error?.message || '');
+    if (/invalid model|model or alias/i.test(em)) throw new Error('الطبقة المجانية العامة متعطلة الآن عند المزوّد (نموذج غير متاح).');
     throw new Error(`تعذّر الوصول للنموذج (${r.status}).`);
   },
 
@@ -209,7 +211,7 @@ const AI = {
     if (audio) throw new Error('رفع التسجيل الصوتي يحتاج مفتاح Gemini مجانيًا (يُضاف من الإعدادات ويبقى على جهازك). أو استخدم زر «تسجيل صوتي» مباشرة.');
     try { return await this.pollinations(text); }
     catch (e) {
-      setStatus(`${e.message} استخدمت الملخص المحلي بدلًا منه.`);
+      setStatus(`${e.message} استخدمت الملخص المحلي. لمفتاح Gemini المجاني من الإعدادات أفضلية: يمنحك ملخصًا بالذكاء الاصطناعي ويرفع التسجيلات الصوتية.`);
       return this.local(text);
     }
   }
