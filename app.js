@@ -128,7 +128,7 @@ const AI = {
     throw lastErr || new Error('فشل الاتصال بالنموذج');
   },
 
-  async pollinations(text) {
+  async pollinations(text, attempt = 0) {
     const r = await fetchJSON('https://text.pollinations.ai/openai', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -145,38 +145,49 @@ const AI = {
     }
     if (r.status === 402 || r.status === 429) {
       const msg = r.json?.error?.message || '';
-      const sec = (msg.match(/after (\d+)s/i) || [])[1];
-      throw new Error(sec ? `الطبقة المجانية العامة تسمح بطلب كل 45 ثانية. أعد المحاولة بعد ${sec} ثانية.` : 'الطبقة المجانية مشغولة الآن. أعد المحاولة بعد قليل.');
+      const sec = Number((msg.match(/after (\d+)s/i) || [])[1] || 0);
+      if (attempt === 0 && sec > 0 && sec <= 25) {
+        setStatus(`الطبقة المجانية مشغولة الآن (حدّ مشترك على الشبكة). نعيد المحاولة بعد ${sec} ثانية…`);
+        await new Promise((res) => setTimeout(res, sec * 1000 + 900));
+        return this.pollinations(text, 1);
+      }
+      throw new Error(sec ? `الطبقة المجانية تسمح بطلب كل 45 ثانية لكل شبكة. أعد المحاولة بعد ${sec} ثانية.` : 'الطبقة المجانية مشغولة الآن. أعد المحاولة بعد قليل.');
     }
     throw new Error(`تعذّر الوصول للنموذج (${r.status}).`);
   },
 
-  /* ملخص محلي بلا إنترنت: ترتيب الجمل حسب تكرار الكلمات المهمة. */
+  /* ملخص محلي بلا إنترنت: ترتيب الجمل حسب تكرار كلماتها المهمة. */
   local(text) {
-    const STOP = new Set(('من في على إلى عن أن إن ما لا لم لن هذا هذه ذلك تلك التي الذي الذين مع أو ثم قد كان كانت يكون تكون هو هي هم نحن أنا أنت كل بعض غير بين عند حتى إذا كما لكن بل ولا وما وهو وهي أي أيضا فقط جدا أكثر أقل نحو خلال بعد قبل حيث كذلك هناك هنا مثلا مثل حول دون سوف ليس ليست له لها به بها منه منها عليه عليها إليه إليها').split(/\s+/));
+    const STOP = new Set(('من في على إلى عن أن إن ما لا لم لن هذا هذه ذلك تلك التي الذي الذين مع أو ثم قد كان كانت يكون تكون هو هي هم نحن أنا أنت كل بعض غير بين عند حتى إذا كما لكن بل ولا وما وهو وهي أي أيضا فقط جدا أكثر أقل نحو خلال بعد قبل حيث كذلك هناك هنا مثلا مثل حول دون سوف ليس ليست له لها به بها منه منها عليه عليها إليه إليها كانت وقد فإن إلا أما إذ لدى منذ ضمن وفق حسب بلا سوى').split(/\s+/));
     const clean = text.replace(/\s+/g, ' ').trim();
-    const sentences = clean.split(/(?<=[.!؟?؛:؛])\s+/).map((s) => s.trim()).filter((s) => s.length > 30);
+    let sentences = clean.split(/(?<=[.!؟?؛])\s+/).map((x) => x.trim()).filter((x) => x.length > 30);
+    if (sentences.length < 4) sentences = clean.split(/(?<=[.،؛])\s+|\n+/).map((x) => x.trim()).filter((x) => x.length > 20);
     const words = clean.split(/[^\u0621-\u064A0-9]+/).filter((w) => w.length > 2 && !STOP.has(w));
     const freq = new Map();
     words.forEach((w) => freq.set(w, (freq.get(w) || 0) + 1));
-    const keywords = [...freq.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map((e) => e[0]);
+    const keywords = [...freq.entries()]
+      .filter(([w, c]) => c >= 2 && w.length >= 4)
+      .sort((a, b) => b[1] - a[1]).slice(0, 6).map((e) => e[0]);
 
-    const scored = sentences.map((s, i) => {
-      const ws = s.split(/[^\u0621-\u064A0-9]+/).filter((w) => w.length > 2 && !STOP.has(w));
-      const score = ws.reduce((acc, w) => acc + (freq.get(w) || 0), 0) / Math.sqrt(ws.length + 1);
-      return { s, i, score };
+    const scored = sentences.map((x, i) => {
+      const ws = x.split(/[^\u0621-\u064A0-9]+/).filter((w) => w.length > 2 && !STOP.has(w));
+      return { x, i, score: ws.reduce((a, w) => a + (freq.get(w) || 0), 0) / Math.sqrt(ws.length + 1) };
     }).sort((a, b) => b.score - a.score);
 
-    const top = scored.slice(0, 5).sort((a, b) => a.i - b.i).map((x) => x.s);
+    const take = (from, n) => scored.slice(from, from + n).sort((a, b) => a.i - b.i).map((y) => y.x);
+    const summary = take(0, Math.min(4, Math.max(1, scored.length - 1)));
+    const keyPoints = take(summary.length, 3);
+
     const questions = [];
-    for (const k of keywords.slice(0, 5)) {
-      const hit = sentences.find((s) => s.includes(k));
-      if (hit) questions.push({ q: `ماذا يقول النص عن «${k}»؟`, a: hit });
+    for (const k of keywords) {
+      const hit = sentences.find((x) => x.includes(k));
+      if (hit && !questions.some((q) => q.a === hit)) questions.push({ q: `ماذا يقول النص عن «${k}»؟`, a: hit });
+      if (questions.length === 4) break;
     }
     return {
-      title: clean.split(' ').slice(0, 7).join(' ') + (clean.split(' ').length > 7 ? '…' : ''),
-      summary: top.length ? top : [clean.slice(0, 240) + '…'],
-      keyPoints: keywords.slice(0, 6).map((k) => `كلمة مفتاحية: ${k}`),
+      title: clean.split(' ').slice(0, 8).join(' ') + (clean.split(' ').length > 8 ? '…' : ''),
+      summary: summary.length ? summary : [clean.slice(0, 220) + '…'],
+      keyPoints,
       questions,
       source: 'local',
       engine: 'ملخص محلي (بدون إنترنت)'
@@ -290,14 +301,12 @@ async function runSummarize(text, audio) {
   const src = (text || '').trim();
   if (!audio && src.length < 120) { setStatus('الصق نصًا أطول (120 حرفًا على الأقل) أو ارفع تسجيلًا.', true); return; }
   btn.disabled = true;
-  const started = Date.now();
   setStatus(audio ? 'أرسل التسجيل للنموذج… قد يأخذ نصف دقيقة.' : 'يقرأ المحاضرة ويلخصها… قد يأخذ نصف دقيقة.');
   try {
     const data = await AI.summarize(src.slice(0, 14000), audio);
-    if (Date.now() - started > 900) setStatus('');
+    if (data.source === 'ai') setStatus('');
     renderSummaryResult(data);
     addSummaryToHistory(data);
-    if (data.source === 'ai') setStatus('');
   } catch (e) {
     setStatus(e.message || 'تعذّر التلخيص. حاول مرة أخرى.', true);
   } finally {
