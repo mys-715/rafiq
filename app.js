@@ -9,12 +9,13 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':
 
 const AR_MONTHS = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
 const AR_DAYS = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+const AR_DAYS_SHORT = ['أحد', 'إثن', 'ثلا', 'أرب', 'خمي', 'جمع', 'سبت'];
 
 const isoOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const todayISO = () => isoOf(new Date());
 const parseISO = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
 const fmtDate = (s) => { if (!s) return ''; const d = parseISO(s); return `${d.getDate()} ${AR_MONTHS[d.getMonth()]}`; };
-const dayLabel = (d) => AR_DAYS[d.getDay()].slice(0, 3);
+const dayLabel = (d) => AR_DAYS_SHORT[d.getDay()];
 const last7 = () => Array.from({ length: 7 }, (_, i) => { const d = new Date(); d.setDate(d.getDate() - (6 - i)); return d; });
 
 /* ================= التخزين ================= */
@@ -478,7 +479,7 @@ function renderHabits() {
       const on = !!h.days[iso];
       const isToday = iso === today;
       return `<button class="day ${on ? 'on' : ''} ${isToday ? 'today' : ''}" type="button" data-habit="${h.id}" data-day="${iso}"
-        ${isToday ? '' : 'disabled'} aria-label="${esc(dayLabel(d))} ${on ? 'منجزة' : 'غير مسجلة'}">
+        aria-label="${esc(AR_DAYS[d.getDay()])} ${esc(fmtDate(iso))}: ${on ? 'مسجلة' : 'غير مسجلة'}">
         <span class="dot"></span><span>${esc(dayLabel(d))}</span>
       </button>`;
     }).join('');
