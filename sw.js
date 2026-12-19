@@ -1,12 +1,15 @@
-/* رفيق — عامل الخدمة: يخزّن هيكل التطبيق ليعمل بلا إنترنت */
-const CACHE = 'rafiq-v4';
+/* رفيق — عامل الخدمة: يخزّن هيكل التطبيق والخط ليعمل بلا إنترنت */
+const CACHE = 'rafiq-v5';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './icon.svg',
-  './manifest.webmanifest'
+  './icon-maskable.svg',
+  './manifest.webmanifest',
+  './cairo-arabic.woff2',
+  './cairo-latin.woff2'
 ];
 
 self.addEventListener('install', (e) => {
@@ -26,7 +29,18 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
-  // نفس الأصل: أعطِ النسخة المخزنة فورًا وحدّثها في الخلفية
+  // الصفحة نفسها: الشبكة أولًا حتى تظهر النسخة الجديدة فورًا، والمخزون عند انقطاع الشبكة
+  if (req.mode === 'navigate' || (url.origin === location.origin && /\/$|\/index\.html$/.test(url.pathname))) {
+    e.respondWith(
+      fetch(req).then((res) => {
+        if (res && res.ok) caches.open(CACHE).then((c) => c.put(req, res.clone()));
+        return res;
+      }).catch(() => caches.match(req).then((hit) => hit || caches.match('./index.html')))
+    );
+    return;
+  }
+
+  // بقية ملفات نفس الأصل: أعطِ النسخة المخزنة فورًا وحدّثها في الخلفية
   if (url.origin === location.origin) {
     e.respondWith(
       caches.match(req).then((hit) => {
@@ -36,17 +50,6 @@ self.addEventListener('fetch', (e) => {
         }).catch(() => hit);
         return hit || net;
       })
-    );
-    return;
-  }
-
-  // الخطوط: نسخة مخزنة أولًا
-  if (/fonts\.(googleapis|gstatic)\.com$/.test(url.hostname)) {
-    e.respondWith(
-      caches.match(req).then((hit) => hit || fetch(req).then((res) => {
-        caches.open(CACHE).then((c) => c.put(req, res.clone()));
-        return res;
-      }).catch(() => hit))
     );
   }
 });

@@ -7,6 +7,8 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+const AR_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+const toAr = (v) => String(v).replace(/[0-9]/g, (d) => AR_DIGITS[+d]);
 const AR_MONTHS = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
 const AR_DAYS = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
 const AR_DAYS_SHORT = ['أحد', 'إثن', 'ثلا', 'أرب', 'خمي', 'جمع', 'سبت'];
@@ -14,13 +16,16 @@ const AR_DAYS_SHORT = ['أحد', 'إثن', 'ثلا', 'أرب', 'خمي', 'جمع
 const isoOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const todayISO = () => isoOf(new Date());
 const parseISO = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
-const fmtDate = (s) => { if (!s) return ''; const d = parseISO(s); return `${d.getDate()} ${AR_MONTHS[d.getMonth()]}`; };
+const fmtDate = (s) => { if (!s) return ''; const d = parseISO(s); return `${toAr(d.getDate())} ${AR_MONTHS[d.getMonth()]} ${toAr(d.getFullYear())}`; };
 const dayLabel = (d) => AR_DAYS_SHORT[d.getDay()];
 const last7 = () => Array.from({ length: 7 }, (_, i) => { const d = new Date(); d.setDate(d.getDate() - (6 - i)); return d; });
+const normAr = (s) => String(s || '').toLowerCase()
+  .replace(/[\u064B-\u0652\u0670\u0640]/g, '')
+  .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').trim();
 
 /* ================= التخزين ================= */
 const KEY = 'rafiq.v1';
-const state = { tasks: [], habits: [], summaries: [], settings: {}, taskFilter: 'all', courseField: 'all' };
+const state = { tasks: [], habits: [], summaries: [], settings: {}, taskFilter: 'all', courseField: 'all', courseQuery: '', editing: null };
 
 function loadState() {
   try {
@@ -41,14 +46,33 @@ function saveState() {
 
 /* ================= الحالة الظاهرة ================= */
 let statusTimer = null;
-function setStatus(msg, isErr = false) {
+function setStatus(msg, isErr = false, busy = false) {
   const el = $('#summaryStatus');
   if (!el) return;
   clearTimeout(statusTimer);
-  if (!msg) { el.hidden = true; return; }
+  if (!msg) { el.hidden = true; el.textContent = ''; return; }
   el.hidden = false;
-  el.textContent = msg;
   el.classList.toggle('err', !!isErr);
+  el.textContent = '';
+  if (busy) {
+    const sp = document.createElement('span');
+    sp.className = 'spinner';
+    sp.setAttribute('aria-hidden', 'true');
+    el.append(sp);
+  }
+  const tx = document.createElement('span');
+  tx.textContent = msg;
+  el.append(tx);
+}
+
+let toastTimer = null;
+function toast(msg, ms = 4000) {
+  const el = $('#toast');
+  if (!el) return;
+  clearTimeout(toastTimer);
+  el.textContent = msg;
+  el.hidden = false;
+  toastTimer = setTimeout(() => { el.hidden = true; }, ms);
 }
 
 /* ================= طبقة الذكاء الاصطناعي ================= */
@@ -99,6 +123,18 @@ async function fetchJSON(url, options, ms = 70000) {
 const AI = {
   hasKey() { return !!(state.settings.geminiKey && state.settings.geminiKey.trim()); },
 
+  /* تحقق فعلي من المفتاح: قائمة النماذج لا تستهلك حصة التوليد */
+  async verifyKey(key) {
+    const r = await fetchJSON(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`, { method: 'GET' }, 20000);
+    if (r.ok) return { ok: true };
+    const msg = String(r.json?.error?.message || r.body || '');
+    if (/API key not valid|API_KEY_INVALID|api key expired|permission denied/i.test(msg)) {
+      return { ok: false, message: 'المفتاح غير صالح أو غير مفعّل. تأكد أنك نسخته كاملًا من aistudio.google.com/apikey.' };
+    }
+    if (r.status === 403) return { ok: false, message: 'المفتاح مرفوض من جوجل (403). تأكد أن Generative Language API مفعّل له.' };
+    return { ok: false, message: `تعذّر التحقق من المفتاح الآن (${r.status}). تأكد من اتصالك ثم أعد المحاولة.` };
+  },
+
   async gemini(parts, key) {
     const models = ['gemini-3.6-flash', 'gemini-2.5-flash', 'gemini-2.0-flash'];
     let lastErr = null;
@@ -121,7 +157,10 @@ const AI = {
       }
       const msg = String(r.json?.error?.message || r.body || '');
       if (/api key not valid|API_KEY_INVALID|api key expired|permission denied/i.test(msg)) {
-        throw new Error('المفتاح غير صالح أو غير مفعّل. تأكد منه في الإعدادات.');
+        state.settings.keyStatus = 'bad';
+        saveState();
+        if (typeof renderAiStatus === 'function') renderAiStatus();
+        throw new Error('المفتاح المحفوظ غير صالح. صحّحه من الإعدادات، أو احذفه لتعود للطبقة المجانية.');
       }
       if (r.status === 429) throw new Error('تجاوزت حد الطلبات المجاني مؤقتًا. انتظر دقيقة وأعد المحاولة.');
       lastErr = new Error(`خطأ ${r.status}`);
@@ -134,6 +173,7 @@ const AI = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        model: 'openai',
         messages: [{ role: 'system', content: PROMPT }, { role: 'user', content: text }]
       })
     }, 90000);
@@ -153,67 +193,87 @@ const AI = {
       }
       throw new Error(sec ? `الطبقة المجانية تسمح بطلب كل 45 ثانية لكل شبكة. أعد المحاولة بعد ${sec} ثانية.` : 'الطبقة المجانية مشغولة الآن. أعد المحاولة بعد قليل.');
     }
-    const em = String(r.json?.error?.message || '');
-    if (/invalid model|model or alias/i.test(em)) throw new Error('الطبقة المجانية العامة متعطلة الآن عند المزوّد (نموذج غير متاح).');
-    throw new Error(`تعذّر الوصول للنموذج (${r.status}).`);
+    throw new Error('الطبقة المجانية العامة غير متاحة الآن. ملخصك المحلي جاهز، ولمفتاح Gemini نتيجة أفضل ودائمة.');
   },
 
-  /* ملخص محلي بلا إنترنت: ترتيب الجمل حسب تكرار كلماتها المهمة. */
+  /* ملخص محلي بلا إنترنت: ترتيب الجمل حسب تكرار كلماتها المهمة، بلا تكرار ولا صيغ أسئلة مكررة. */
   local(text) {
     const STOP = new Set(('من في على إلى عن أن إن ما لا لم لن هذا هذه ذلك تلك التي الذي الذين مع أو ثم قد كان كانت يكون تكون هو هي هم نحن أنا أنت كل بعض غير بين عند حتى إذا كما لكن بل ولا وما وهو وهي أي أيضا فقط جدا أكثر أقل نحو خلال بعد قبل حيث كذلك هناك هنا مثلا مثل حول دون سوف ليس ليست له لها به بها منه منها عليه عليها إليه إليها كانت وقد فإن إلا أما إذ لدى منذ ضمن وفق حسب بلا سوى').split(/\s+/));
-    const clean = text.replace(/\s+/g, ' ').trim();
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return null;
+
     let sentences = clean.split(/(?<=[.!؟?؛])\s+/).map((x) => x.trim()).filter((x) => x.length > 30);
     if (sentences.length < 4) sentences = clean.split(/(?<=[.،؛])\s+|\n+/).map((x) => x.trim()).filter((x) => x.length > 20);
-    const words = clean.split(/[^\u0621-\u064A0-9]+/).filter((w) => w.length > 2 && !STOP.has(w));
-    const freq = new Map();
-    words.forEach((w) => freq.set(w, (freq.get(w) || 0) + 1));
-    const keywords = [...freq.entries()]
-      .filter(([w, c]) => c >= 2 && w.length >= 4)
-      .sort((a, b) => b[1] - a[1]).slice(0, 6).map((e) => e[0]);
+    if (!sentences.length) sentences = [clean.slice(0, 220)];
 
-    const scored = sentences.map((x, i) => {
-      const ws = x.split(/[^\u0621-\u064A0-9]+/).filter((w) => w.length > 2 && !STOP.has(w));
+    const tokens = (s) => s.split(/[^\u0621-\u064A0-9]+/).filter((w) => w.length > 2 && !STOP.has(w));
+    const freq = new Map();
+    tokens(clean).forEach((w) => freq.set(w, (freq.get(w) || 0) + 1));
+
+    /* إزالة الجمل المتطابقة أو شبه المتطابقة */
+    const keep = [];
+    const overlap = (a, b) => {
+      const A = new Set(tokens(a)), B = new Set(tokens(b));
+      if (!A.size || !B.size) return 0;
+      let n = 0;
+      A.forEach((w) => { if (B.has(w)) n++; });
+      return n / Math.min(A.size, B.size);
+    };
+    sentences.forEach((s) => { if (keep.every((k) => overlap(k, s) < 0.75)) keep.push(s); });
+
+    const scored = keep.map((x, i) => {
+      const ws = tokens(x);
       return { x, i, score: ws.reduce((a, w) => a + (freq.get(w) || 0), 0) / Math.sqrt(ws.length + 1) };
     }).sort((a, b) => b.score - a.score);
 
-    const take = (from, n) => scored.slice(from, from + n).sort((a, b) => a.i - b.i).map((y) => y.x);
-    const summary = take(0, Math.min(4, Math.max(1, scored.length - 1)));
-    const keyPoints = take(summary.length, 3);
+    const pool = scored.length ? scored : [{ x: clean.slice(0, 220), i: 0, score: 1 }];
+    const takeCount = Math.min(pool.length, Math.max(2, Math.min(4, Math.ceil(pool.length / 2))));
+    const summaryPick = pool.slice(0, takeCount).sort((a, b) => a.i - b.i);
+    const rest = pool.slice(takeCount);
+    const keyPick = rest.slice(0, Math.min(3, rest.length)).sort((a, b) => a.i - b.i);
 
+    /* أسئلة بصيغ متنوعة، كل سؤال من جملة مختلفة */
+    const keywords = [...freq.entries()].filter(([w, c]) => c >= 2 && w.length >= 4).sort((a, b) => b[1] - a[1]).map((e) => e[0]);
+    const used = new Set();
     const questions = [];
+    const templates = [
+      (k) => `ما المقصود بـ«${k}» في المحاضرة؟`,
+      (k) => `كيف يشرح النص «${k}»؟`,
+      (k) => `اذكر ما ورد عن «${k}».`,
+      (k) => `لماذا يُعدّ «${k}» مهمًا هنا؟`,
+      (k) => `ما علاقة «${k}» بموضوع المحاضرة؟`
+    ];
     for (const k of keywords) {
-      const hit = sentences.find((x) => x.includes(k));
-      if (hit && !questions.some((q) => q.a === hit)) questions.push({ q: `ماذا يقول النص عن «${k}»؟`, a: hit });
-      if (questions.length === 4) break;
+      if (questions.length >= 4) break;
+      const hit = sentences.find((x) => x.includes(k) && !used.has(x));
+      if (!hit) continue;
+      used.add(hit);
+      questions.push({ q: templates[questions.length % templates.length](k), a: hit });
     }
+    if (!questions.length && sentences.length) questions.push({ q: 'لخّص الفكرة العامة للمحاضرة في جملتين.', a: sentences[0] });
+
+    const firstWords = sentences[0].split(' ').slice(0, 8).join(' ').replace(/[.،؛:]$/, '');
     return {
-      title: clean.split(' ').slice(0, 8).join(' ') + (clean.split(' ').length > 8 ? '…' : ''),
-      summary: summary.length ? summary : [clean.slice(0, 220) + '…'],
-      keyPoints,
+      title: firstWords + (sentences[0].split(' ').length > 8 ? '…' : ''),
+      summary: summaryPick.length ? summaryPick.map((s) => s.x) : [clean.slice(0, 220) + '…'],
+      keyPoints: keyPick.map((s) => s.x),
       questions,
       source: 'local',
       engine: 'ملخص محلي (بدون إنترنت)'
     };
   },
 
-  async summarize(text, audio) {
+  /* الطبقة المحسّنة: مفتاح Gemini إن وُجد، وإلا الطبقة العامة المجانية. الملخص المحلي لا يمر من هنا. */
+  async enhance(text, audio) {
     const key = (state.settings.geminiKey || '').trim();
     if (key) {
       const parts = [];
       if (audio) parts.push({ inline_data: { mime_type: audio.mime, data: audio.data } });
       parts.push({ text: audio ? PROMPT + '\n\nالنص مرفق كمقطع صوتي لمحاضرة؛ استخدمه كمصدر وحيد.' : PROMPT + '\n\nالنص:\n' + text });
-      try { return await this.gemini(parts, key); }
-      catch (e) {
-        if (audio) throw e;
-        setStatus(`تعذّر استخدام مفتاحك (${e.message}). جرّبت الطبقة المجانية العامة…`);
-      }
+      return await this.gemini(parts, key);
     }
-    if (audio) throw new Error('رفع التسجيل الصوتي يحتاج مفتاح Gemini مجانيًا (يُضاف من الإعدادات ويبقى على جهازك). أو استخدم زر «تسجيل صوتي» مباشرة.');
-    try { return await this.pollinations(text); }
-    catch (e) {
-      setStatus(`${e.message} استخدمت الملخص المحلي. لمفتاح Gemini المجاني من الإعدادات أفضلية: يمنحك ملخصًا بالذكاء الاصطناعي ويرفع التسجيلات الصوتية.`);
-      return this.local(text);
-    }
+    if (audio) throw new Error('تلخيص التسجيل الصوتي يحتاج مفتاح Gemini المجاني (الإعدادات ← حفظ المفتاح). أو استخدم زر «تسجيل صوتي» ليُحوَّل الكلام إلى نص أولًا.');
+    return await this.pollinations(text);
   }
 };
 
@@ -222,13 +282,15 @@ const EXAMPLE_TEXT = `الشبكات العصبية الاصطناعية: تتك
 
 function renderSummaryResult(data, opts = {}) {
   const box = $('#summaryResult');
-  const badge = data.source === 'ai'
+  const isAi = data.source === 'ai';
+  const badge = isAi
     ? `<span class="badge">${esc(data.engine || 'ملخص بالذكاء الاصطناعي')}</span>`
-    : `<span class="badge local">ملخص محلي بدون إنترنت</span>`;
+    : '<span class="badge local">ملخص محلي — يعمل بلا إنترنت</span>';
   const list = (items) => items.length ? `<ul>${items.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : '<p class="hint">لا يوجد.</p>';
   const qa = data.questions.length
     ? data.questions.map((q) => `<details class="qa"><summary>${esc(q.q)}</summary>${q.a ? `<p>${esc(q.a)}</p>` : ''}</details>`).join('')
     : '<p class="hint">لا توجد أسئلة.</p>';
+  const canEnhance = !isAi && !!((opts.text || data.text));
 
   box.hidden = false;
   box.innerHTML = `
@@ -242,28 +304,72 @@ function renderSummaryResult(data, opts = {}) {
       <div class="sum-block"><h3>الملخص</h3>${list(data.summary)}</div>
       <div class="sum-block"><h3>أهم النقاط</h3>${list(data.keyPoints)}</div>
       <div class="sum-block"><h3>أسئلة مراجعة</h3>${qa}</div>
+      ${data.truncated ? '<p class="sum-note">نصك أطول من ١٤٬٠٠٠ حرف، فاقتصر التلخيص على أوله. الباقي لم يُقرأ.</p>' : ''}
+      ${canEnhance ? '<p class="sum-note">التحسين يرسل نص المحاضرة إلى مزوّد ذكاء اصطناعي خارجي (Google عند وجود مفتاح، وإلا مزوّد عام مجاني).</p>' : ''}
       <div class="sum-actions">
-        <button class="btn ghost" type="button" id="copySumBtn">نسخ الملخص</button>
-        ${opts.historyId ? '' : '<button class="btn ghost" type="button" id="saveSumBtn">حفظ في المحفوظات</button>'}
+        <button class="btn ghost" type="button" id="copySumBtn">
+          <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg> نسخ الملخص
+        </button>
+        ${opts.historyId ? '' : '<button class="btn ghost" type="button" id="saveSumBtn"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg> حفظ في المحفوظات</button>'}
+        ${canEnhance ? '<button class="btn primary" type="button" id="enhanceSumBtn"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg> تحسين بالذكاء الاصطناعي</button>' : ''}
       </div>
     </div>`;
 
   const plain = () => [
     data.title || 'ملخص', '', 'الملخص:', ...data.summary.map((x) => `• ${x}`), '', 'أهم النقاط:', ...data.keyPoints.map((x) => `• ${x}`),
-    '', 'أسئلة مراجعة:', ...data.questions.map((q, i) => `${i + 1}. ${q.q}${q.a ? `\n   ${q.a}` : ''}`)
+    '', 'أسئلة مراجعة:', ...data.questions.map((q, i) => `${toAr(i + 1)}. ${q.q}${q.a ? `\n   ${q.a}` : ''}`)
   ].join('\n');
 
-  $('#copySumBtn').addEventListener('click', async (ev) => {
-    try { await navigator.clipboard.writeText(plain()); ev.target.textContent = 'تم النسخ ✓'; setTimeout(() => (ev.target.textContent = 'نسخ الملخص'), 1600); }
-    catch (e) { setStatus('المتصفح منع النسخ. حدّد النص وانسخه يدويًا.', true); }
+  const copyBtn = $('#copySumBtn');
+  copyBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(plain());
+      copyBtn.innerHTML = 'تم النسخ';
+      setTimeout(() => { copyBtn.innerHTML = '<svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg> نسخ الملخص'; }, 1600);
+    } catch (e) { setStatus('المتصفح منع النسخ. حدّد النص وانسخه يدويًا.', true); }
   });
+
   const saveBtn = $('#saveSumBtn');
-  if (saveBtn) saveBtn.addEventListener('click', () => { addSummaryToHistory(data); saveBtn.textContent = 'محفوظ ✓'; saveBtn.disabled = true; });
+  if (saveBtn) saveBtn.addEventListener('click', () => {
+    addSummaryToHistory(data);
+    saveBtn.textContent = 'محفوظ';
+    saveBtn.disabled = true;
+  });
+
+  const enhanceBtn = $('#enhanceSumBtn');
+  if (enhanceBtn) enhanceBtn.addEventListener('click', async () => {
+    const source = opts.text || data.text || '';
+    if (!source) return;
+    enhanceBtn.disabled = true;
+    setStatus('يحسّن الملخص بالذكاء الاصطناعي…', false, true);
+    try {
+      const better = await AI.enhance(source, null);
+      if (opts.historyId) updateHistory(opts.historyId, better);
+      setStatus('');
+      renderSummaryResult(better, { historyId: opts.historyId, text: source });
+    } catch (e) {
+      setStatus(`الملخص المحلي جاهز فوق ويبقى محفوظًا. تعذّر التحسين: ${e.message}`, false);
+      enhanceBtn.disabled = false;
+    }
+  });
+
   box.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function addSummaryToHistory(data) {
-  state.summaries.unshift({ id: uid(), at: Date.now(), ...data });
+  const rec = { id: uid(), at: Date.now(), ...data };
+  state.summaries.unshift(rec);
+  state.summaries = state.summaries.slice(0, 40);
+  saveState();
+  renderHistory();
+  return rec.id;
+}
+
+function updateHistory(id, data) {
+  const rec = state.summaries.find((x) => x.id === id);
+  if (!rec) return;
+  const keep = { id: rec.id, at: rec.at, text: rec.text };
+  Object.assign(rec, data, keep);
   saveState();
   renderHistory();
 }
@@ -271,28 +377,40 @@ function addSummaryToHistory(data) {
 function renderHistory() {
   const box = $('#summaryHistory');
   if (!state.summaries.length) {
-    box.innerHTML = '<p class="empty">لا ملخصات محفوظة بعد. أول ملخص تحفظه يظهر هنا.</p>';
+    box.innerHTML = `<div class="empty">
+      <p>لا ملخصات محفوظة بعد. أول ملخص تعمله يظهر هنا تلقائيًا.</p>
+      <button class="btn primary" type="button" data-empty="go-summarize">
+        <svg class="ic" aria-hidden="true"><use href="#i-doc"/></svg> الصق محاضرة
+      </button>
+    </div>`;
+    const b = $('[data-empty="go-summarize"]', box);
+    if (b) b.addEventListener('click', () => { $('#lectureText').focus(); $('#lectureText').scrollIntoView({ behavior: 'smooth', block: 'center' }); });
     return;
   }
   box.innerHTML = state.summaries.map((s) => `
     <div class="card" style="margin-bottom:0">
-      <div class="row between">
+      <div class="row between gap">
         <div style="min-width:0">
-          <div class="sum-title" style="font-size:15px">${esc(s.title || 'ملخص')}</div>
+          <div class="sum-title" style="font-size:15.5px">${esc(s.title || 'ملخص')}</div>
           <div class="hint">${esc(fmtDate(isoOf(new Date(s.at))))} · ${s.source === 'ai' ? 'ذكاء اصطناعي' : 'محلي'}</div>
         </div>
         <div class="row gap-sm">
           <button class="btn ghost" type="button" data-open="${s.id}">فتح</button>
-          <button class="btn ghost danger" type="button" data-del="${s.id}" aria-label="حذف">✕</button>
+          <button class="task-act danger" type="button" data-del="${s.id}" aria-label="حذف الملخص">
+            <svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>
+          </button>
         </div>
       </div>
     </div>`).join('');
 
   $$('[data-open]', box).forEach((b) => b.addEventListener('click', () => {
     const s = state.summaries.find((x) => x.id === b.dataset.open);
-    if (s) renderSummaryResult(s, { historyId: s.id });
+    if (s) renderSummaryResult(s, { historyId: s.id, text: s.text });
   }));
   $$('[data-del]', box).forEach((b) => b.addEventListener('click', () => {
+    const s = state.summaries.find((x) => x.id === b.dataset.del);
+    if (!s) return;
+    if (!confirm(`حذف ملخص «${s.title || 'ملخص'}»؟ لا يمكن التراجع.`)) return;
     state.summaries = state.summaries.filter((x) => x.id !== b.dataset.del);
     saveState(); renderHistory();
   }));
@@ -301,24 +419,55 @@ function renderHistory() {
 async function runSummarize(text, audio) {
   const btn = $('#summarizeBtn');
   const src = (text || '').trim();
-  if (!audio && src.length < 120) { setStatus('الصق نصًا أطول (120 حرفًا على الأقل) أو ارفع تسجيلًا.', true); return; }
+  if (!audio && src.length < 120) { setStatus('الصق نصًا أطول (١٢٠ حرفًا على الأقل) أو ارفع تسجيلًا.', true); return; }
   btn.disabled = true;
-  setStatus(audio ? 'أرسل التسجيل للنموذج… قد يأخذ نصف دقيقة.' : 'يقرأ المحاضرة ويلخصها… قد يأخذ نصف دقيقة.');
-  try {
-    const data = await AI.summarize(src.slice(0, 14000), audio);
-    if (data.source === 'ai') setStatus('');
-    renderSummaryResult(data);
-    addSummaryToHistory(data);
-  } catch (e) {
-    setStatus(e.message || 'تعذّر التلخيص. حاول مرة أخرى.', true);
-  } finally {
-    btn.disabled = false;
+  btn.setAttribute('aria-busy', 'true');
+
+  if (audio) {
+    setStatus('يستمع للتسجيل ويلخصه… قد يأخذ نصف دقيقة.', false, true);
+    try {
+      const data = await AI.enhance('', audio);
+      const id = addSummaryToHistory(data);
+      setStatus('');
+      renderSummaryResult(data, { historyId: id });
+    } catch (e) {
+      setStatus(e.message || 'تعذّر تلخيص التسجيل. حاول مرة أخرى.', true);
+    } finally {
+      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
+    }
+    return;
   }
+
+  const source = src.slice(0, 14000);
+  const truncated = src.length > source.length;
+  const local = AI.local(source);
+  if (!local) { setStatus('تعذّر تلخيص النص. تأكد أنه نص عربي واضح.', true); btn.disabled = false; btn.removeAttribute('aria-busy'); return; }
+  local.text = source;
+  if (truncated) local.truncated = true;
+  const id = addSummaryToHistory(local);
+  renderSummaryResult(local, { historyId: id, text: source });
+
+  if (AI.hasKey()) {
+    setStatus('الملخص المحلي جاهز. يحسّنه الآن بالذكاء الاصطناعي…', false, true);
+    try {
+      const data = await AI.enhance(source, null);
+      updateHistory(id, data);
+      setStatus('');
+      renderSummaryResult(data, { historyId: id, text: source });
+    } catch (e) {
+      setStatus(`الملخص المحلي جاهز ومحفوظ. تعذّر التحسين بالذكاء الاصطناعي: ${e.message}`, false);
+    }
+  } else {
+    setStatus('');
+  }
+  btn.disabled = false;
+  btn.removeAttribute('aria-busy');
 }
 
 function setupSummaries() {
   const ta = $('#lectureText');
-  const count = () => { $('#charCount').textContent = `${ta.value.trim().length} حرف`; };
+  const count = () => { $('#charCount').textContent = `${toAr(ta.value.trim().length)} حرف`; };
   ta.addEventListener('input', count);
   count();
 
@@ -367,10 +516,10 @@ function setupSummaries() {
     ev.target.value = '';
     if (!file) return;
     if (!AI.hasKey()) {
-      setStatus('رفع التسجيل يحتاج مفتاح Gemini المجاني من الإعدادات (دقيقتان، ويبقى على جهازك). الآن تقدر تسجل بالمايك مباشرة.', true);
+      setStatus('رفع التسجيل يحتاج مفتاح Gemini المجاني (الإعدادات ← حفظ المفتاح، دقيقتان). الآن تقدر تسجل بالمايك مباشرة.', true);
       return;
     }
-    if (file.size > 15 * 1024 * 1024) { setStatus('الملف كبير. الحد 15 ميجابايت.', true); return; }
+    if (file.size > 15 * 1024 * 1024) { setStatus('الملف كبير. الحد ١٥ ميجابايت.', true); return; }
     const reader = new FileReader();
     reader.onload = () => {
       const b64 = String(reader.result).split(',')[1] || '';
@@ -387,8 +536,8 @@ function taskStatus(t) {
   if (!t.due) return { label: 'بلا تاريخ', late: false };
   const today = todayISO();
   if (t.due < today) return { label: `متأخرة · ${fmtDate(t.due)}`, late: true };
-  if (t.due === today) return { label: 'اليوم', late: false };
-  return { label: fmtDate(t.due), late: false };
+  if (t.due === today) return { label: `اليوم · ${fmtDate(t.due)}`, late: false };
+  return { label: `التسليم ${fmtDate(t.due)}`, late: false };
 }
 
 function renderTasks() {
@@ -406,39 +555,141 @@ function renderTasks() {
   if (state.taskFilter === 'done') list = list.filter((t) => t.done);
 
   if (!list.length) {
-    box.innerHTML = `<p class="empty">${state.tasks.length ? 'لا مهام في هذا الفلتر.' : 'لا مهام بعد. أضف أول مهمة من الأعلى.'}</p>`;
+    if (state.tasks.length) {
+      box.innerHTML = `<div class="empty"><p>لا مهام في هذا الفلتر.</p>
+        <button class="btn ghost" type="button" data-empty="all-tasks">اعرض كل المهام</button></div>`;
+      const b = $('[data-empty="all-tasks"]', box);
+      if (b) b.addEventListener('click', () => {
+        state.taskFilter = 'all';
+        $$('#taskFilters .chip').forEach((c) => c.classList.toggle('active', c.dataset.filter === 'all'));
+        renderTasks();
+      });
+    } else {
+      box.innerHTML = `<div class="empty"><p>لا مهام بعد. أضف أول مهمة وتابعها من هنا.</p>
+        <button class="btn primary" type="button" data-empty="add-task">
+          <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> أضف مهمة
+        </button></div>`;
+      const b = $('[data-empty="add-task"]', box);
+      if (b) b.addEventListener('click', () => { $('#taskTitle').focus(); $('#taskTitle').scrollIntoView({ behavior: 'smooth', block: 'center' }); });
+    }
     return;
   }
+
   box.innerHTML = list.map((t) => {
     const st = taskStatus(t);
+    if (state.editing && state.editing.type === 'task' && state.editing.id === t.id) {
+      return `<div class="task editing">
+        <div class="task-main" style="cursor:default">
+          <label class="sr-only" for="edit-task-${t.id}">تعديل عنوان المهمة</label>
+          <input id="edit-task-${t.id}" class="input" value="${esc(t.title)}" maxlength="140" data-edit-input="${t.id}">
+          <div class="row gap-sm top-gap">
+            <button class="btn primary" type="button" data-edit-save="${t.id}">حفظ</button>
+            <button class="btn ghost" type="button" data-edit-cancel="1">إلغاء</button>
+          </div>
+        </div>
+      </div>`;
+    }
     return `<div class="task ${t.done ? 'done' : ''}">
-      <input type="checkbox" ${t.done ? 'checked' : ''} data-toggle="${t.id}" aria-label="تعليم منجزة">
-      <div class="task-main">
+      <label class="task-check" title="تعليم منجزة">
+        <input type="checkbox" ${t.done ? 'checked' : ''} data-toggle="${t.id}" aria-label="تعليم «${esc(t.title)}» منجزة">
+      </label>
+      <div class="task-main" role="button" tabindex="0" data-toggle-row="${t.id}" aria-label="تعليم «${esc(t.title)}» منجزة">
         <div class="task-title">${esc(t.title)}</div>
         <div class="task-meta ${st.late ? 'late' : ''}">${esc(st.label)}</div>
       </div>
-      <button class="task-del" type="button" data-remove="${t.id}" aria-label="حذف">✕</button>
+      <button class="task-act" type="button" data-edit="${t.id}" aria-label="تعديل «${esc(t.title)}»">
+        <svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg>
+      </button>
+      <button class="task-act danger" type="button" data-remove="${t.id}" aria-label="حذف «${esc(t.title)}»">
+        <svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>
+      </button>
     </div>`;
   }).join('');
 
-  $$('[data-toggle]', box).forEach((el) => el.addEventListener('change', () => {
-    const t = state.tasks.find((x) => x.id === el.dataset.toggle);
-    if (t) { t.done = el.checked; saveState(); renderTasks(); }
-  }));
+  const flip = (id, force) => {
+    const t = state.tasks.find((x) => x.id === id);
+    if (!t) return;
+    t.done = typeof force === 'boolean' ? force : !t.done;
+    saveState(); renderTasks();
+  };
+  $$('[data-toggle]', box).forEach((el) => el.addEventListener('change', () => flip(el.dataset.toggle, el.checked)));
+  $$('[data-toggle-row]', box).forEach((el) => {
+    el.addEventListener('click', () => flip(el.dataset.toggleRow));
+    el.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); flip(el.dataset.toggleRow); }
+    });
+  });
   $$('[data-remove]', box).forEach((el) => el.addEventListener('click', () => {
+    const t = state.tasks.find((x) => x.id === el.dataset.remove);
+    if (!t) return;
+    if (!confirm(`حذف مهمة «${t.title}»؟ لا يمكن التراجع.`)) return;
     state.tasks = state.tasks.filter((x) => x.id !== el.dataset.remove);
     saveState(); renderTasks();
   }));
+  $$('[data-edit]', box).forEach((el) => el.addEventListener('click', () => {
+    state.editing = { type: 'task', id: el.dataset.edit };
+    renderTasks();
+  }));
+  const cancel = $('[data-edit-cancel]', box);
+  if (cancel) cancel.addEventListener('click', () => { state.editing = null; renderTasks(); });
+  const saveBtn = $('[data-edit-save]', box);
+  if (saveBtn) saveBtn.addEventListener('click', () => {
+    const id = saveBtn.dataset.editSave;
+    const input = $(`[data-edit-input="${id}"]`, box);
+    const t = state.tasks.find((x) => x.id === id);
+    if (t && input && input.value.trim()) t.title = input.value.trim();
+    state.editing = null;
+    saveState(); renderTasks();
+  });
+  const editInput = $('[data-edit-input]', box);
+  if (editInput) {
+    editInput.focus();
+    editInput.select();
+    editInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); if (saveBtn) saveBtn.click(); }
+      if (ev.key === 'Escape') { state.editing = null; renderTasks(); }
+    });
+  }
 }
 
 function setupTasks() {
-  $('#taskDate').value = '';
+  const dSel = $('#taskDay'), mSel = $('#taskMonth'), ySel = $('#taskYear');
+  const out = $('#taskDateOut');
+  const now = new Date();
+  const fill = (sel, items, ph) => {
+    sel.innerHTML = `<option value="">${ph}</option>` + items.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+  };
+  fill(dSel, Array.from({ length: 31 }, (_, i) => [String(i + 1), toAr(i + 1)]), 'يوم');
+  fill(mSel, AR_MONTHS.map((m, i) => [String(i + 1), m]), 'شهر');
+  fill(ySel, Array.from({ length: 4 }, (_, i) => [String(now.getFullYear() + i), toAr(now.getFullYear() + i)]), 'سنة');
+
+  const dueOf = () => {
+    if (!dSel.value || !mSel.value || !ySel.value) return '';
+    const y = +ySel.value, m = +mSel.value;
+    const dim = new Date(y, m, 0).getDate();
+    const d = Math.min(+dSel.value, dim);
+    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  };
+  const echo = () => {
+    const v = dueOf();
+    out.textContent = v ? `التسليم: ${fmtDate(v)}` : 'بلا تاريخ — اختر يومًا وشهرًا وسنة.';
+  };
+  const reset = () => { dSel.value = ''; mSel.value = ''; ySel.value = ''; echo(); };
+  [dSel, mSel, ySel].forEach((s) => s.addEventListener('change', echo));
+  echo();
+
   $('#taskForm').addEventListener('submit', (ev) => {
     ev.preventDefault();
     const title = $('#taskTitle').value.trim();
     if (!title) return;
-    state.tasks.push({ id: uid(), title, due: $('#taskDate').value || '', done: false, created: Date.now() });
-    $('#taskTitle').value = ''; $('#taskDate').value = '';
+    state.tasks.push({ id: uid(), title, due: dueOf(), done: false, created: Date.now() });
+    $('#taskTitle').value = '';
+    reset();
+    if (state.taskFilter !== 'all') {
+      state.taskFilter = 'all';
+      $$('#taskFilters .chip').forEach((c) => c.classList.toggle('active', c.dataset.filter === 'all'));
+      toast('أُضيفت المهمة، ورجّعنا الفلتر إلى «الكل» حتى تراها.');
+    }
     saveState(); renderTasks();
     $('#taskTitle').focus();
   });
@@ -452,45 +703,98 @@ function setupTasks() {
 }
 
 /* ================= العادات ================= */
+const dayMs = 86400000;
+const habitAge = (h) => {
+  const start = h.created ? new Date(h.created) : new Date();
+  return Math.max(1, Math.min(7, Math.floor((Date.now() - start.getTime()) / dayMs) + 1));
+};
+const habitBase = (h) => Math.min(7, habitAge(h));
+
 function weekPct(h) {
   const days = last7();
   const hit = days.filter((d) => h.days[isoOf(d)]).length;
-  return Math.round((hit / 7) * 100);
+  return Math.round((hit / habitBase(h)) * 100);
 }
 
 function renderHabits() {
   const box = $('#habitsList');
-  const overall = state.habits.length
-    ? Math.round(state.habits.reduce((a, h) => a + weekPct(h), 0) / state.habits.length)
-    : 0;
-  $('#habitOverall').textContent = `${overall}%`;
   const days = last7();
-  $('#habitOverallBars').innerHTML = days.map((d) => {
+  const hits = state.habits.reduce((a, h) => a + days.filter((d) => h.days[isoOf(d)]).length, 0);
+  const possible = state.habits.reduce((a, h) => a + habitBase(h), 0);
+  const overall = possible ? Math.round((hits / possible) * 100) : 0;
+
+  $('#habitOverall').textContent = `${toAr(overall)}٪`;
+  $('#habitBasis').textContent = possible
+    ? `محسوبة على ${toAr(possible)} فرصة تسجيل`
+    : '';
+
+  const bars = $('#habitOverallBars');
+  bars.innerHTML = days.map((d) => {
     const any = state.habits.some((h) => h.days[isoOf(d)]);
-    return `<div class="bar ${any ? 'on' : ''}" style="height:${any ? 46 : 16}px" title="${esc(dayLabel(d))}"></div>`;
+    return `<div class="bar ${any ? 'on' : ''}" style="height:${any ? 52 : 18}px"></div>`;
   }).join('');
+  bars.setAttribute('aria-label', 'مخطط آخر ٧ أيام: ' + days.map((d) => {
+    const any = state.habits.some((h) => h.days[isoOf(d)]);
+    return `${AR_DAYS[d.getDay()]} ${any ? 'مسجّل' : 'غير مسجّل'}`;
+  }).join('، '));
+  $('#habitOverallLabels').innerHTML = days.map((d) => `<span>${esc(dayLabel(d))}</span>`).join('');
+
+  const note = $('#habitNote');
+  if (!state.habits.length) {
+    note.textContent = 'ما عندك عادات بعد. أضف عادة واحدة وسجّلها كل يوم، والنسبة تُحسب على الأيام المنقضية منذ إضافتها (حتى ٧ أيام).';
+  } else if (hits === 0) {
+    note.textContent = 'كل عاداتك عند ٠٪ هذا الأسبوع. سجّل يومًا واحدًا اليوم، وتبدأ النسبة تتحرك.';
+  } else {
+    note.textContent = `سجّلت ${toAr(hits)} من ${toAr(possible)} فرصة. النسبة على الأيام المنقضية منذ إضافة كل عادة (حتى ٧ أيام).`;
+  }
 
   if (!state.habits.length) {
-    box.innerHTML = '<p class="empty">لا عادات بعد. أضف عادة واحدة وتابعها أسبوعًا.</p>';
+    box.innerHTML = `<div class="empty"><p>لا عادات بعد. أضف عادة واحدة وتابعها أسبوعًا.</p>
+      <button class="btn primary" type="button" data-empty="add-habit">
+        <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> أضف عادة
+      </button></div>`;
+    const b = $('[data-empty="add-habit"]', box);
+    if (b) b.addEventListener('click', () => { $('#habitName').focus(); $('#habitName').scrollIntoView({ behavior: 'smooth', block: 'center' }); });
     return;
   }
+
   const today = todayISO();
   box.innerHTML = state.habits.map((h) => {
+    if (state.editing && state.editing.type === 'habit' && state.editing.id === h.id) {
+      return `<div class="habit editing">
+        <div class="habit-top">
+          <label class="sr-only" for="edit-habit-${h.id}">تعديل اسم العادة</label>
+          <input id="edit-habit-${h.id}" class="input" value="${esc(h.name)}" maxlength="60" data-edit-input="${h.id}">
+        </div>
+        <div class="row gap-sm top-gap">
+          <button class="btn primary" type="button" data-edit-save="${h.id}">حفظ</button>
+          <button class="btn ghost" type="button" data-edit-cancel="1">إلغاء</button>
+        </div>
+      </div>`;
+    }
     const cells = days.map((d) => {
       const iso = isoOf(d);
       const on = !!h.days[iso];
       const isToday = iso === today;
       return `<button class="day ${on ? 'on' : ''} ${isToday ? 'today' : ''}" type="button" data-habit="${h.id}" data-day="${iso}"
-        aria-label="${esc(AR_DAYS[d.getDay()])} ${esc(fmtDate(iso))}: ${on ? 'مسجلة' : 'غير مسجلة'}">
+        aria-pressed="${on ? 'true' : 'false'}"
+        aria-label="${esc(AR_DAYS[d.getDay()])} ${esc(fmtDate(iso))}: ${on ? 'مسجّلة' : 'غير مسجّلة'}">
         <span class="dot"></span><span>${esc(dayLabel(d))}</span>
       </button>`;
     }).join('');
+    const base = habitBase(h);
     return `<div class="habit">
       <div class="habit-top">
         <span class="habit-name">${esc(h.name)}</span>
-        <span class="habit-pct">${weekPct(h)}% هذا الأسبوع</span>
+        <span class="habit-pct">${toAr(weekPct(h))}٪ <small>من ${toAr(base)} ${base === 1 ? 'يوم' : 'أيام'}</small></span>
       </div>
       <div class="days">${cells}</div>
+      <div class="row gap-sm top-gap">
+        <button class="btn ghost small" type="button" data-edit="${h.id}">
+          <svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> تعديل
+        </button>
+        <button class="btn ghost small danger" type="button" data-remove="${h.id}">حذف</button>
+      </div>
     </div>`;
   }).join('');
 
@@ -501,6 +805,37 @@ function renderHabits() {
     if (h.days[d]) delete h.days[d]; else h.days[d] = 1;
     saveState(); renderHabits();
   }));
+  $$('[data-edit]', box).forEach((el) => el.addEventListener('click', () => {
+    state.editing = { type: 'habit', id: el.dataset.edit };
+    renderHabits();
+  }));
+  $$('[data-remove]', box).forEach((el) => el.addEventListener('click', () => {
+    const h = state.habits.find((x) => x.id === el.dataset.remove);
+    if (!h) return;
+    if (!confirm(`حذف عادة «${h.name}» مع سجل أيامها؟ لا يمكن التراجع.`)) return;
+    state.habits = state.habits.filter((x) => x.id !== el.dataset.remove);
+    saveState(); renderHabits();
+  }));
+  const cancel = $('[data-edit-cancel]', box);
+  if (cancel) cancel.addEventListener('click', () => { state.editing = null; renderHabits(); });
+  const saveBtn = $('[data-edit-save]', box);
+  if (saveBtn) saveBtn.addEventListener('click', () => {
+    const id = saveBtn.dataset.editSave;
+    const input = $(`[data-edit-input="${id}"]`, box);
+    const h = state.habits.find((x) => x.id === id);
+    if (h && input && input.value.trim()) h.name = input.value.trim();
+    state.editing = null;
+    saveState(); renderHabits();
+  });
+  const editInput = $('[data-edit-input]', box);
+  if (editInput) {
+    editInput.focus();
+    editInput.select();
+    editInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); if (saveBtn) saveBtn.click(); }
+      if (ev.key === 'Escape') { state.editing = null; renderHabits(); }
+    });
+  }
 }
 
 function setupHabits() {
@@ -550,14 +885,39 @@ const COURSES = [
 function renderCourses() {
   const fields = ['all', ...new Set(COURSES.map((c) => c.f))];
   const chips = $('#courseFilters');
-  chips.innerHTML = fields.map((f) => `<button class="chip ${state.courseField === f ? 'active' : ''}" type="button" data-field="${esc(f)}">${f === 'all' ? 'الكل' : esc(f)}</button>`).join('');
-  const list = state.courseField === 'all' ? COURSES : COURSES.filter((c) => c.f === state.courseField);
-  $('#coursesList').innerHTML = list.map((c) => `
+  chips.innerHTML = fields.map((f) => `<button class="chip ${state.courseField === f ? 'active' : ''}" type="button" data-field="${esc(f)}" aria-pressed="${state.courseField === f ? 'true' : 'false'}">${f === 'all' ? 'الكل' : esc(f)}</button>`).join('');
+
+  const q = normAr(state.courseQuery);
+  let list = state.courseField === 'all' ? COURSES : COURSES.filter((c) => c.f === state.courseField);
+  if (q) list = list.filter((c) => normAr(`${c.t} ${c.p} ${c.f} ${c.d}`).includes(q));
+
+  const counter = $('#courseCount');
+  counter.textContent = q
+    ? `${toAr(list.length)} نتيجة من ${toAr(COURSES.length)} كورس`
+    : `${toAr(list.length)} كورس في ${toAr(fields.length - 1)} مجالات`;
+
+  const box = $('#coursesList');
+  if (!list.length) {
+    box.innerHTML = `<div class="empty"><p>ما فيه كورس يطابق «${esc(state.courseQuery.trim())}».</p>
+      <button class="btn ghost" type="button" data-empty="clear-search">امسح البحث</button></div>`;
+    const b = $('[data-empty="clear-search"]', box);
+    if (b) b.addEventListener('click', () => {
+      state.courseQuery = '';
+      $('#courseSearch').value = '';
+      renderCourses();
+      $('#courseSearch').focus();
+    });
+    return;
+  }
+
+  box.innerHTML = list.map((c) => `
     <div class="course">
       <h3>${esc(c.t)}</h3>
       <div class="meta"><span>${esc(c.p)}</span><span>·</span><span>${esc(c.f)}</span><span>·</span><span>${esc(c.lang)}</span></div>
       <p>${esc(c.d)}</p>
-      <a class="go" href="${esc(c.u)}" target="_blank" rel="noopener noreferrer">افتح الكورس مجانًا</a>
+      <a class="go" href="${esc(c.u)}" target="_blank" rel="noopener noreferrer">افتح الكورس مجانًا
+        <svg class="ic" aria-hidden="true"><use href="#i-open"/></svg>
+      </a>
     </div>`).join('');
 }
 
@@ -568,15 +928,28 @@ function setupCourses() {
     state.courseField = b.dataset.field;
     renderCourses();
   });
+  const search = $('#courseSearch');
+  search.addEventListener('input', () => { state.courseQuery = search.value; renderCourses(); });
 }
 
 /* ================= الإعدادات ================= */
 function renderAiStatus() {
   const el = $('#aiStatus');
   if (!el) return;
-  el.textContent = AI.hasKey()
-    ? 'مفتاح Gemini محفوظ على جهازك: تلخيص كامل بالذكاء الاصطناعي، ورفع التسجيلات الصوتية يعمل.'
-    : 'بلا مفتاح: يستخدم الطبقة المجانية العامة (طلب واحد كل 45 ثانية)، وإن فشلت يلخّص محليًا بلا إنترنت.';
+  el.classList.remove('bad');
+  if (!AI.hasKey()) {
+    el.textContent = 'الملخص المحلي يعمل دائمًا، بلا مفتاح وبلا إنترنت. مفتاح Gemini المجاني يضيف ملخصًا أقوى ويفتح رفع التسجيلات الصوتية.';
+    return;
+  }
+  const st = state.settings.keyStatus;
+  if (st === 'ok') {
+    el.textContent = 'المفتاح محفوظ ومُتحقَّق منه عند جوجل: التحسين بالذكاء الاصطناعي يعمل، ورفع التسجيلات الصوتية يعمل.';
+  } else if (st === 'bad') {
+    el.textContent = 'المفتاح المحفوظ غير صالح: لن يُرسل أي نص إلى جوجل حتى تصحّحه. الملخص المحلي يعمل.';
+    el.classList.add('bad');
+  } else {
+    el.textContent = 'مفتاح محفوظ ولم يُتحقق منه بعد. سيُجرَّب عند أول تحسين.';
+  }
 }
 
 function setupSettings() {
@@ -584,15 +957,47 @@ function setupSettings() {
   $('#settingsBtn').addEventListener('click', () => { renderAiStatus(); dlg.showModal(); });
   $('#geminiKey').value = state.settings.geminiKey || '';
 
-  $('#saveKeyBtn').addEventListener('click', () => {
-    const v = $('#geminiKey').value.trim();
+  const keyInput = $('#geminiKey');
+  const saveKey = async () => {
+    const v = keyInput.value.trim();
+    const btn = $('#saveKeyBtn');
+    if (!v) {
+      delete state.settings.geminiKey;
+      delete state.settings.keyStatus;
+      saveState(); renderAiStatus();
+      $('#aiStatus').textContent = 'لا مفتاح: التطبيق يستخدم الملخص المحلي فقط.';
+      return;
+    }
+    btn.disabled = true;
+    $('#aiStatus').classList.remove('bad');
+    $('#aiStatus').textContent = 'يتحقق من المفتاح عند جوجل…';
+    let res;
+    try { res = await AI.verifyKey(v); }
+    catch (e) { res = { ok: false, message: 'تعذّر الوصول إلى جوجل. تأكد من اتصالك ثم أعد المحاولة.' }; }
+    btn.disabled = false;
+    if (!res.ok) {
+      delete state.settings.geminiKey;
+      state.settings.keyStatus = 'bad';
+      saveState();
+      const el = $('#aiStatus');
+      el.textContent = `${res.message} لم يُحفظ المفتاح.`;
+      el.classList.add('bad');
+      return;
+    }
     state.settings.geminiKey = v;
-    saveState(); renderAiStatus();
-    $('#aiStatus').textContent = v ? 'تم حفظ المفتاح على هذا الجهاز فقط.' : 'حُذف المفتاح.';
+    state.settings.keyStatus = 'ok';
+    saveState();
+    renderAiStatus();
+    $('#aiStatus').textContent = 'تم التحقق من المفتاح وحفظه على هذا الجهاز فقط. اضغط «لخّص الآن» وسيُحسَّن الملخص تلقائيًا.';
+  };
+  $('#saveKeyBtn').addEventListener('click', saveKey);
+  keyInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); saveKey(); }
   });
   $('#clearKeyBtn').addEventListener('click', () => {
     delete state.settings.geminiKey;
-    $('#geminiKey').value = '';
+    delete state.settings.keyStatus;
+    keyInput.value = '';
     saveState(); renderAiStatus();
   });
 
@@ -637,9 +1042,14 @@ const VIEWS = ['summaries', 'tasks', 'habits', 'courses'];
 function showView(name) {
   if (!VIEWS.includes(name)) name = 'summaries';
   VIEWS.forEach((v) => { const el = $(`#view-${v}`); if (el) el.hidden = v !== name; });
-  $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === name));
+  $$('.tab').forEach((t) => {
+    const on = t.dataset.view === name;
+    t.classList.toggle('active', on);
+    t.setAttribute('aria-selected', on ? 'true' : 'false');
+    if (on) t.setAttribute('aria-current', 'page'); else t.removeAttribute('aria-current');
+  });
   if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
-  window.scrollTo({ top: 0, behavior: 'instant' in window ? 'instant' : 'auto' });
+  window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
 function setupNav() {
