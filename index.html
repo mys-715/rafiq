@@ -34,6 +34,8 @@
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.6 13.7 8.3 18.4 10 13.7 11.7 12 16.4 10.3 11.7 5.6 10 10.3 8.3 12 3.6Z"/><path d="M18.4 16.2 19.1 18l1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8Z"/></symbol>
     <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4.5 19.5h4L19 9a2.1 2.1 0 0 0 0-3l-1-1a2.1 2.1 0 0 0-3 0L4.5 15.5v4Z"/><path d="m14.5 6.5 3 3"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5.2v13.6M5.2 12h13.6"/></symbol>
+    <symbol id="i-files" viewBox="0 0 24 24"><path d="M8.6 3.8h5.2L18 8v10.2a1.4 1.4 0 0 1-1.4 1.4H8.6a1.4 1.4 0 0 1-1.4-1.4V5.2a1.4 1.4 0 0 1 1.4-1.4Z"/><path d="M13.8 3.8V8H18"/><circle cx="11.2" cy="13.9" r="2.3"/><path d="m13 15.7 1.9 1.9"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8.4 5.6 18 12l-9.6 6.4V5.6Z"/></symbol>
     <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.8" y="5.4" width="16.4" height="14.8" rx="3"/><path d="M3.8 10.2h16.4"/><path d="M8.4 3.6v3.6M15.6 3.6v3.6"/></symbol>
   </defs>
 </svg>
@@ -67,6 +69,9 @@
     <button class="tab" type="button" role="tab" id="tab-courses" data-view="courses">
       <svg class="ic" aria-hidden="true"><use href="#i-cap"/></svg><span>كورسات</span>
     </button>
+    <button class="tab" type="button" role="tab" id="tab-ask" data-view="ask">
+      <svg class="ic" aria-hidden="true"><use href="#i-files"/></svg><span>ملفاتك</span>
+    </button>
   </div>
 </nav>
 
@@ -88,15 +93,21 @@
           <svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span id="micLabel">تسجيل صوتي</span>
         </button>
         <label class="btn ghost" for="audioInput">
-          <svg class="ic" aria-hidden="true"><use href="#i-upload"/></svg> رفع تسجيل
+          <svg class="ic" aria-hidden="true"><use href="#i-upload"/></svg> رفع ملف صوتي
         </label>
-        <input id="audioInput" type="file" accept="audio/*" hidden>
+        <input id="audioInput" type="file" accept=".mp3,.m4a,.wav,.ogg,audio/mpeg,audio/mp4,audio/x-m4a,audio/wav,audio/ogg" hidden>
       </div>
 
       <div class="submit-row">
         <span class="hint" id="charCount">٠ حرف</span>
         <button class="btn primary block" id="summarizeBtn" type="button">لخّص الآن</button>
       </div>
+      <p class="hint top-gap" id="audioHint">رفع ملف صوتي: mp3، m4a، wav، ogg — حتى ١٥ ميجابايت. التحويل إلى نص يحتاج مفتاح Gemini.</p>
+    </div>
+
+    <div id="audioSavedWrap" hidden>
+      <h2 class="section-title">ملفات صوتية محفوظة على جهازك</h2>
+      <div id="audioSaved" class="stack"></div>
     </div>
 
     <p class="status" id="summaryStatus" role="status" aria-live="polite" hidden></p>
@@ -167,6 +178,51 @@
     <div id="habitsList" class="stack"></div>
   </section>
 
+  <!-- ============ اسأل ملفاتك ============ -->
+  <section class="view" id="view-ask" role="tabpanel" aria-labelledby="tab-ask" hidden>
+    <h1 class="view-title">اسأل ملفاتك</h1>
+    <p class="view-sub">ارفع ملفك (PDF نصي أو DOCX أو TXT) أو الصق نصًا، واسأل عنه. الفهرسة والسؤال داخل جهازك، بلا إنترنت وبلا مفتاح.</p>
+
+    <div class="card">
+      <div class="row wrap gap-sm">
+        <label class="btn ghost" for="docInput">
+          <svg class="ic" aria-hidden="true"><use href="#i-upload"/></svg> رفع ملف
+        </label>
+        <input id="docInput" type="file" accept=".pdf,.docx,.txt,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
+        <button class="btn ghost" id="pasteToggle" type="button" aria-expanded="false">
+          <svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> لصق نص
+        </button>
+      </div>
+      <p class="hint top-gap">المدعوم: PDF نصي، DOCX، TXT — حتى ٢٠ ميجابايت. الملف يُقرأ ويُفهرس داخل المتصفح، ولا يُرسل إلى أي جهة.</p>
+
+      <div id="pasteWrap" class="top-gap" hidden>
+        <label class="label" for="pasteName">اسم الملف</label>
+        <input id="pasteName" class="input" placeholder="مثال: محاضرة الشبكات" maxlength="80">
+        <label class="label top-gap" for="pasteText">النص</label>
+        <textarea id="pasteText" class="textarea" rows="5" placeholder="الصق نص المحاضرة أو الملزمة…"></textarea>
+        <button class="btn primary block top-gap" id="pasteAdd" type="button">أضف النص للفهرسة</button>
+      </div>
+
+      <p class="status" id="askStatus" role="status" aria-live="polite" hidden></p>
+    </div>
+
+    <h2 class="section-title">ملفاتك المفهرسة</h2>
+    <div id="docList" class="stack"></div>
+
+    <div class="card" id="askCard" hidden>
+      <label class="label" for="askInput">سؤالك عن الملفات</label>
+      <div class="ask-row">
+        <input id="askInput" class="input" placeholder="مثال: ما شروط الصيغة الثالثة؟" maxlength="200">
+        <button class="btn primary" id="askBtn" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg> اسأل
+        </button>
+      </div>
+      <p class="hint top-gap">بلا مفتاح: نعرض أقرب ثلاثة مقاطع وجوابًا مقتطفًا منها. مع مفتاح Gemini: يُصاغ الجواب من المقاطع نفسها فقط.</p>
+    </div>
+
+    <div id="askResult" class="anchor" hidden></div>
+  </section>
+
   <!-- ============ كورسات ============ -->
   <section class="view" id="view-courses" role="tabpanel" aria-labelledby="tab-courses" hidden>
     <h1 class="view-title">كورسات مجانية</h1>
@@ -228,12 +284,13 @@
     </div>
 
     <p class="hint about">
-      رفيق يعمل بالكامل في متصفحك: مهامك وعاداتك وملخصاتك محفوظة على جهازك (localStorage)، ولا يوجد حساب ولا سيرفر.
+      رفيق يعمل بالكامل في متصفحك: مهامك وعاداتك وملخصاتك محفوظة على جهازك (localStorage)، وملفاتك المفهرسة وتسجيلاتك في IndexedDB على جهازك وحده. لا يوجد حساب ولا سيرفر.
       صُنع لمشاركة ForgeHacks — مسار الخير الاجتماعي.
     </p>
   </form>
 </dialog>
 
+<script src="extract.js" defer></script>
 <script src="app.js" defer></script>
 </body>
 </html>
