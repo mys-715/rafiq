@@ -1082,6 +1082,16 @@ function init() {
   renderAll();
   showView(location.hash.slice(1) || 'summaries');
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    /* عند نشر نسخة جديدة: عامل الخدمة الجديد يأخذ الصفحة، فنعيد تحميلها مرة واحدة
+       ليظهر التحديث فورًا بدل أن تبقى الصفحة على ملفات الكاش القديمة. */
+    let hadController = !!navigator.serviceWorker.controller;
+    let reloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) { hadController = true; return; }
+      if (reloading) return;
+      reloading = true;
+      location.reload();
+    });
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 }

@@ -1,5 +1,5 @@
 /* رفيق — عامل الخدمة: يخزّن هيكل التطبيق والخط ليعمل بلا إنترنت */
-const CACHE = 'rafiq-v5';
+const CACHE = 'rafiq-v6';
 const ASSETS = [
   './',
   './index.html',
