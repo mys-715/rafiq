@@ -204,6 +204,17 @@ select.input {
 .btn.small { padding: 6px 12px; font-size: 13.5px; min-height: 36px; }
 .btn.small .ic { width: 16px; height: 16px; }
 .btn[disabled] { opacity: .6; cursor: progress; }
+/* زر التسجيل أثناء التسجيل: أحمر واضح بكلمة «إيقاف» ظاهرة */
+.btn.recording {
+  background: var(--danger); border-color: var(--danger); color: #fff;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent);
+}
+.btn.recording .ic { stroke: currentColor; }
+/* تأكيد النسخ: علامة صح ولون نجاح ثم يرجع الزر لحاله */
+.btn.done {
+  color: var(--accent); border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
 .submit-row { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
 .submit-row .hint { text-align: start; }
 

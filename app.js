@@ -75,6 +75,30 @@ function toast(msg, ms = 4000) {
   toastTimer = setTimeout(() => { el.hidden = true; }, ms);
 }
 
+/* نسخ نص مع بديل للمتصفحات التي تمنع navigator.clipboard */
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) { /* نجرّب الطريقة اليدوية */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch (e) { return false; }
+}
+
 /* ================= طبقة الذكاء الاصطناعي ================= */
 const PROMPT = `أنت مساعد دراسي عربي للطلاب الجامعيين. لخّص النص التالي (محاضرة أو ملزمة) تلخيصًا دقيقًا بلا إضافة معلومات من عندك.
 أعد JSON فقط، بلا أي شرح خارجي، بهذا الشكل بالضبط:
@@ -160,40 +184,12 @@ const AI = {
         state.settings.keyStatus = 'bad';
         saveState();
         if (typeof renderAiStatus === 'function') renderAiStatus();
-        throw new Error('المفتاح المحفوظ غير صالح. صحّحه من الإعدادات، أو احذفه لتعود للطبقة المجانية.');
+        throw new Error('المفتاح المحفوظ غير صالح. صحّحه من الإعدادات، أو احذفه لتعود إلى الملخص المحلي.');
       }
       if (r.status === 429) throw new Error('تجاوزت حد الطلبات المجاني مؤقتًا. انتظر دقيقة وأعد المحاولة.');
       lastErr = new Error(`خطأ ${r.status}`);
     }
     throw lastErr || new Error('فشل الاتصال بالنموذج');
-  },
-
-  async pollinations(text, attempt = 0) {
-    const r = await fetchJSON('https://text.pollinations.ai/openai', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: 'openai',
-        messages: [{ role: 'system', content: PROMPT }, { role: 'user', content: text }]
-      })
-    }, 90000);
-    if (r.ok) {
-      const txt = r.json?.choices?.[0]?.message?.content || r.body || '';
-      const data = normalize(parseJSONLoose(txt));
-      if (data) return { ...data, source: 'ai', engine: 'Pollinations (طبقة مجانية)' };
-      throw new Error('رد غير مفهوم من النموذج');
-    }
-    if (r.status === 402 || r.status === 429) {
-      const msg = r.json?.error?.message || '';
-      const sec = Number((msg.match(/after (\d+)s/i) || [])[1] || 0);
-      if (attempt === 0 && sec > 0 && sec <= 25) {
-        setStatus(`الطبقة المجانية مشغولة الآن (حدّ مشترك على الشبكة). نعيد المحاولة بعد ${sec} ثانية…`);
-        await new Promise((res) => setTimeout(res, sec * 1000 + 900));
-        return this.pollinations(text, 1);
-      }
-      throw new Error(sec ? `الطبقة المجانية تسمح بطلب كل 45 ثانية لكل شبكة. أعد المحاولة بعد ${sec} ثانية.` : 'الطبقة المجانية مشغولة الآن. أعد المحاولة بعد قليل.');
-    }
-    throw new Error('الطبقة المجانية العامة غير متاحة الآن. ملخصك المحلي جاهز، ولمفتاح Gemini نتيجة أفضل ودائمة.');
   },
 
   /* ملخص محلي بلا إنترنت: ترتيب الجمل حسب تكرار كلماتها المهمة، بلا تكرار ولا صيغ أسئلة مكررة. */
@@ -263,7 +259,7 @@ const AI = {
     };
   },
 
-  /* الطبقة المحسّنة: مفتاح Gemini إن وُجد، وإلا الطبقة العامة المجانية. الملخص المحلي لا يمر من هنا. */
+  /* الطبقة المحسّنة: مفتاح Gemini وحده. الملخص المحلي لا يمر من هنا. */
   async enhance(text, audio) {
     const key = (state.settings.geminiKey || '').trim();
     if (key) {
@@ -273,7 +269,7 @@ const AI = {
       return await this.gemini(parts, key);
     }
     if (audio) throw new Error('تلخيص التسجيل الصوتي يحتاج مفتاح Gemini المجاني (الإعدادات ← حفظ المفتاح). أو استخدم زر «تسجيل صوتي» ليُحوَّل الكلام إلى نص أولًا.');
-    return await this.pollinations(text);
+    throw new Error('تحسين الملخص يحتاج مفتاح Gemini المجاني (الإعدادات ← حفظ المفتاح). الملخص المحلي يعمل بلا مفتاح.');
   }
 };
 
@@ -290,7 +286,7 @@ function renderSummaryResult(data, opts = {}) {
   const qa = data.questions.length
     ? data.questions.map((q) => `<details class="qa"><summary>${esc(q.q)}</summary>${q.a ? `<p>${esc(q.a)}</p>` : ''}</details>`).join('')
     : '<p class="hint">لا توجد أسئلة.</p>';
-  const canEnhance = !isAi && !!((opts.text || data.text));
+  const canEnhance = !isAi && AI.hasKey() && !!((opts.text || data.text));
 
   box.hidden = false;
   box.innerHTML = `
@@ -305,7 +301,7 @@ function renderSummaryResult(data, opts = {}) {
       <div class="sum-block"><h3>أهم النقاط</h3>${list(data.keyPoints)}</div>
       <div class="sum-block"><h3>أسئلة مراجعة</h3>${qa}</div>
       ${data.truncated ? '<p class="sum-note">نصك أطول من ١٤٬٠٠٠ حرف، فاقتصر التلخيص على أوله. الباقي لم يُقرأ.</p>' : ''}
-      ${canEnhance ? '<p class="sum-note">التحسين يرسل نص المحاضرة إلى مزوّد ذكاء اصطناعي خارجي (Google عند وجود مفتاح، وإلا مزوّد عام مجاني).</p>' : ''}
+      ${canEnhance ? '<p class="sum-note">التحسين يرسل نص المحاضرة إلى Google عبر مفتاحك المحفوظ.</p>' : ''}
       <div class="sum-actions">
         <button class="btn ghost" type="button" id="copySumBtn">
           <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg> نسخ الملخص
@@ -321,12 +317,21 @@ function renderSummaryResult(data, opts = {}) {
   ].join('\n');
 
   const copyBtn = $('#copySumBtn');
+  const copyIdle = '<svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg> نسخ الملخص';
+  let copyTimer = null;
   copyBtn.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(plain());
-      copyBtn.innerHTML = 'تم النسخ';
-      setTimeout(() => { copyBtn.innerHTML = '<svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg> نسخ الملخص'; }, 1600);
-    } catch (e) { setStatus('المتصفح منع النسخ. حدّد النص وانسخه يدويًا.', true); }
+    const ok = await copyText(plain());
+    if (!ok) { setStatus('المتصفح منع النسخ. حدّد النص وانسخه يدويًا.', true); return; }
+    setStatus('');
+    clearTimeout(copyTimer);
+    copyBtn.classList.add('done');
+    copyBtn.innerHTML = '<svg class="ic" aria-hidden="true"><use href="#i-tick"/></svg> تم النسخ';
+    copyBtn.setAttribute('aria-label', 'تم نسخ الملخص');
+    copyTimer = setTimeout(() => {
+      copyBtn.classList.remove('done');
+      copyBtn.innerHTML = copyIdle;
+      copyBtn.removeAttribute('aria-label');
+    }, 2200);
   });
 
   const saveBtn = $('#saveSumBtn');
@@ -482,6 +487,15 @@ function setupSummaries() {
     micBtn.disabled = true;
   } else {
     let rec = null, on = false;
+    const micUse = micBtn.querySelector('use');
+    const setMic = (recording) => {
+      micBtn.classList.toggle('recording', recording);
+      micBtn.setAttribute('aria-pressed', recording ? 'true' : 'false');
+      micBtn.title = recording ? 'إيقاف التسجيل' : 'تسجيل صوتي';
+      micUse.setAttribute('href', recording ? '#i-stop' : '#i-mic');
+      $('#micLabel').textContent = recording ? 'إيقاف' : 'تسجيل صوتي';
+    };
+    setMic(false);
     micBtn.addEventListener('click', () => {
       if (on) { rec.stop(); return; }
       rec = new SR();
@@ -501,12 +515,12 @@ function setupSummaries() {
         count();
       };
       rec.onerror = (ev) => {
-        on = false; micBtn.classList.remove('primary');
+        on = false; setMic(false);
         setStatus(ev.error === 'not-allowed' ? 'المتصفح رفض إذن المايك. اسمح بالمايك وحاول مرة أخرى.' : `توقف التسجيل (${ev.error}).`, true);
       };
-      rec.onend = () => { on = false; micBtn.classList.remove('primary'); setStatus(''); };
-      try { rec.start(); on = true; micBtn.classList.add('primary'); setStatus('جاري التسجيل… تكلم بوضوح، واضغط الزر مرة أخرى للإيقاف.'); }
-      catch (e) { setStatus('تعذّر بدء التسجيل.', true); }
+      rec.onend = () => { on = false; setMic(false); setStatus(''); };
+      try { rec.start(); on = true; setMic(true); setStatus('جاري التسجيل… تكلم بوضوح، واضغط «إيقاف» عند الانتهاء.'); }
+      catch (e) { on = false; setMic(false); setStatus('تعذّر بدء التسجيل.', true); }
     });
   }
 
@@ -879,7 +893,7 @@ const COURSES = [
   { t: 'أكاديمية خان بالعربية', p: 'Khan Academy', f: 'رياضيات وعلوم', lang: 'عربي', u: 'https://ar.khanacademy.org/', d: 'رياضيات وعلوم من الابتدائي للجامعي، بالعربية ومجانًا.' },
   { t: 'MIT OpenCourseWare', p: 'MIT', f: 'رياضيات وعلوم', lang: 'إنجليزي', u: 'https://ocw.mit.edu/', d: 'محاضرات وملازم معهد ماساتشوستس كاملة ومجانية.' },
   { t: '3Blue1Brown', p: '3Blue1Brown', f: 'رياضيات وعلوم', lang: 'إنجليزي', u: 'https://www.3blue1brown.com/', d: 'شرح بصري للتفاضل والجبر الخطي والشبكات العصبية.' },
-  { t: 'PhET بالعربية', p: 'جامعة كولورادو', f: 'رياضيات وعلوم', lang: 'عربي', u: 'https://phet.colorado.edu/ar/', d: 'محاكاات تفاعلية للفيزياء والكيمياء والرياضيات.' }
+  { t: 'PhET بالعربية', p: 'جامعة كولورادو', f: 'رياضيات وعلوم', lang: 'عربي', u: 'https://phet.colorado.edu/ar/', d: 'محاكاة تفاعلية للفيزياء والكيمياء والرياضيات.' }
 ];
 
 function renderCourses() {
