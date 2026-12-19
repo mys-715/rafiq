@@ -120,7 +120,7 @@ a { color: var(--accent); }
   border-top: 1px solid var(--line);
   padding-bottom: env(safe-area-inset-bottom);
 }
-.tabbar-inner { display: grid; grid-template-columns: repeat(4, 1fr); }
+.tabbar-inner { display: grid; grid-template-columns: repeat(5, 1fr); }
 .tab {
   border: 0; background: transparent; color: var(--muted);
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
@@ -351,6 +351,33 @@ select.input {
 }
 .course a.go .ic { width: 16px; height: 16px; }
 
+
+/* ===== اسأل ملفاتك ===== */
+.ask-row { display: flex; gap: 8px; align-items: stretch; }
+.ask-row .input { flex: 1 1 auto; min-width: 0; }
+.ask-row .btn { flex: 0 0 auto; }
+.doc, .audio-item {
+  display: flex; align-items: center; gap: 10px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px;
+}
+.doc-main { flex: 1; min-width: 0; }
+.doc .task-title, .audio-item .task-title { font-size: 15px; }
+.answer-text {
+  font-size: 15.5px; line-height: 1.9; margin-top: 12px;
+  background: var(--accent-soft); border-radius: 12px; padding: 12px 14px;
+}
+.snippet { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--bg); }
+.snippet + .snippet { margin-top: 8px; }
+.snippet-src { font-size: 12.5px; color: var(--accent); font-weight: 700; margin-bottom: 4px; }
+.snippet p { font-size: 14px; color: var(--ink); line-height: 1.85; overflow-wrap: anywhere; }
+mark { background: #fde68a; color: inherit; border-radius: 4px; padding: 0 2px; }
+@media (prefers-color-scheme: dark) { mark { background: #6b4c05; color: #fff; } }
+
+/* الملفات الصوتية: العنوان في سطر والأزرار تحته على الجوال */
+.audio-item { flex-wrap: wrap; row-gap: 8px; }
+.audio-item .doc-main { flex: 1 1 100%; }
+@media (min-width: 780px) { .audio-item .doc-main { flex: 1 1 auto; } }
+
 /* ===== الإعدادات ===== */
 .dialog {
   border: 1px solid var(--line-strong); border-radius: 20px; padding: 0;
@@ -404,6 +431,12 @@ select.input {
   :root { --shell: 880px; }
   .view-sub { font-size: 16px; }
   .card { padding: 20px; }
+}
+@media (max-width: 380px) {
+  .tab { font-size: 11.5px; padding: 8px 2px; gap: 2px; }
+  .tab .ic { width: 20px; height: 20px; }
+  .ask-row { flex-wrap: wrap; }
+  .ask-row .btn { width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
